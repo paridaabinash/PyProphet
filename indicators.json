@@ -1,0 +1,5 @@
+[
+  { "id": "ma_20", "type": "sma", "length": 20, "color": "#2962FF", "lineWidth": 2 },
+  { "id": "ma_50", "type": "sma", "length": 50, "color": "#FF9800", "lineWidth": 2 },
+  { "id": "ma_200", "type": "sma", "length": 200, "color": "#E0E0E0", "lineWidth": 2 }
+]

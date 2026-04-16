@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>PyProphet | Analytics Dashboard</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <style>
+        body { background-color: #0f172a; color: #f8fafc; font-family: 'Inter', sans-serif; }
+        .card { background-color: #1e293b; border: 1px solid #334155; border-radius: 12px; }
+        .text-success { color: #10b981 !important; }
+        .text-danger { color: #ef4444 !important; }
+        .text-warning { color: #f59e0b !important; }
+        .card-title { font-size: 0.9rem; color: #94a3b8; text-transform: uppercase; letter-spacing: 1px; }
+        .display-value { font-size: 2.5rem; font-weight: bold; }
+    </style>
+</head>
+<body class="p-4">
+    <div class="container-fluid">
+        <h2 class="mb-4">📈 PyProphet Analytics Dashboard</h2>
+        
+        <!-- Top KPIs -->
+        <div class="row g-4 mb-4">
+            <div class="col-md-3">
+                <div class="card p-4">
+                    <div class="card-title">Total Signals (>70%)</div>
+                    <div class="display-value" id="kpi-total">0</div>
+                </div>
+            </div>
+            <div class="col-md-3">
+                <div class="card p-4">
+                    <div class="card-title">Win Rate</div>
+                    <div class="display-value text-success" id="kpi-winrate">0%</div>
+                </div>
+            </div>
+            <div class="col-md-3">
+                <div class="card p-4">
+                    <div class="card-title">Active Trades</div>
+                    <div class="display-value text-warning" id="kpi-active">0</div>
+                </div>
+            </div>
+            <div class="col-md-3">
+                <div class="card p-4">
+                    <div class="card-title">Auto-Invalidated</div>
+                    <div class="display-value text-danger" id="kpi-invalidated">0</div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Charts Row -->
+        <div class="row g-4">
+            <div class="col-md-6">
+                <div class="card p-4 h-100">
+                    <h5 class="mb-4 text-center">Trade Outcomes</h5>
+                    <div style="height: 300px; display: flex; justify-content: center;">
+                         <canvas id="outcomesChart"></canvas>
+                    </div>
+                </div>
+            </div>
+            <div class="col-md-6">
+                <div class="card p-4 h-100">
+                    <h5 class="mb-4 text-center">Invalidation Forensics</h5>
+                    <div style="height: 300px; display: flex; justify-content: center;">
+                        <canvas id="forensicsChart"></canvas>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        async function fetchAnalytics() {
+            try {
+                const response = await fetch('/api/analytics');
+                const result = await response.json();
+                const data = result.data;
+
+                // Update KPIs
+                document.getElementById('kpi-total').innerText = data.total_signals_generated;
+                document.getElementById('kpi-winrate').innerText = data.win_rate_percentage + '%';
+                document.getElementById('kpi-active').innerText = data.trade_breakdown.active_mid_trade;
+                document.getElementById('kpi-invalidated').innerText = data.trade_breakdown.auto_invalidated;
+
+                // Render Outcomes Chart (Doughnut)
+                new Chart(document.getElementById('outcomesChart'), {
+                    type: 'doughnut',
+                    data: {
+                        labels: ['Wins (TP)', 'Losses (SL)', 'Invalidated'],
+                        datasets: [{
+                            data: [
+                                data.trade_breakdown.wins_tp, 
+                                data.trade_breakdown.losses_sl, 
+                                data.trade_breakdown.auto_invalidated
+                            ],
+                            backgroundColor: ['#10b981', '#ef4444', '#64748b'],
+                            borderWidth: 0
+                        }]
+                    },
+                    options: { maintainAspectRatio: false, plugins: { legend: { position: 'bottom', labels: { color: '#f8fafc' } } } }
+                });
+
+                // Render Forensics Chart (Bar)
+                new Chart(document.getElementById('forensicsChart'), {
+                    type: 'bar',
+                    data: {
+                        labels: ['Time Out (>45m)', 'Spike Variance', 'Pattern Break'],
+                        datasets: [{
+                            label: 'Invalidation Count',
+                            data: [
+                                data.invalidation_forensics.time_limit_exceeded, 
+                                data.invalidation_forensics.price_spike, 
+                                data.invalidation_forensics.pattern_break
+                            ],
+                            backgroundColor: '#f59e0b',
+                            borderRadius: 4
+                        }]
+                    },
+                    options: { 
+                        maintainAspectRatio: false, 
+                        plugins: { legend: { display: false } },
+                        scales: { 
+                            y: { beginAtZero: true, ticks: { color: '#94a3b8' }, grid: { color: '#334155' } },
+                            x: { ticks: { color: '#94a3b8' }, grid: { display: false } }
+                        }
+                    }
+                });
+
+            } catch (error) {
+                console.error("Error fetching analytics:", error);
+            }
+        }
+
+        // Fetch data on load
+        fetchAnalytics();
+    </script>
+</body>
+</html>

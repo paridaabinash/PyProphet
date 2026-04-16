@@ -1,0 +1,12 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(xargs ls:*)",
+      "Bash(pg_isready -h localhost -p 5433)",
+      "Bash(npx ng:*)",
+      "Bash(python -c \"from backend.services.aggregator import generate_report; print\\('aggregator OK'\\)\")",
+      "Bash(python -c \"from backend.services.backtest_engine import backtest_engine_loop; print\\('backtest_engine OK'\\)\")",
+      "Bash(python -c \"from backend.models import BacktestEvent; print\\('suppression_reason' in [c.name for c in BacktestEvent.__table__.columns]\\)\")"
+    ]
+  }
+}

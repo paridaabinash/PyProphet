@@ -1,0 +1,49 @@
+<div id="dashboard-container">
+  <!-- Top: Mode Control Bar -->
+  <app-mode-control></app-mode-control>
+
+  <!-- View Tabs -->
+  <div class="view-tabs">
+    <button [class.active]="activeView === 'chart'" (click)="activeView = 'chart'">CHART</button>
+    <button [class.active]="activeView === 'trades'" (click)="activeView = 'trades'">TRADES</button>
+    <button [class.active]="activeView === 'backtest'" (click)="activeView = 'backtest'">BACKTEST</button>
+  </div>
+
+  <!-- Main Content -->
+  <div id="main-content">
+    <!-- Chart View -->
+    <div *ngIf="activeView === 'chart'" style="height: 100%;">
+      <as-split unit="percent" direction="horizontal" [gutterSize]="4">
+        <as-split-area [size]="65">
+          <div class="panel" id="chart-panel">
+            <app-chart></app-chart>
+          </div>
+        </as-split-area>
+        <as-split-area [size]="35">
+          <as-split unit="percent" direction="vertical" [gutterSize]="4">
+            <as-split-area [size]="60">
+              <div class="panel" id="chat-panel">
+                <app-chat></app-chat>
+              </div>
+            </as-split-area>
+            <as-split-area [size]="40">
+              <div class="panel" id="logs-panel">
+                <app-logs></app-logs>
+              </div>
+            </as-split-area>
+          </as-split>
+        </as-split-area>
+      </as-split>
+    </div>
+
+    <!-- Trades View -->
+    <div *ngIf="activeView === 'trades'" style="height: 100%;">
+      <app-trades></app-trades>
+    </div>
+
+    <!-- Backtest View -->
+    <div *ngIf="activeView === 'backtest'" style="height: 100%; overflow-y: auto;">
+      <app-backtest></app-backtest>
+    </div>
+  </div>
+</div>

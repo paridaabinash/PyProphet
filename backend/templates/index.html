@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>PyProphet Live Engine</title>
+    <!-- TradingView Lightweight Charts Library -->
+    <script src="https://unpkg.com/lightweight-charts/dist/lightweight-charts.standalone.production.js"></script>
+    <!-- Custom CSS -->
+    <link rel="stylesheet" href="/static/style.css">
+    <!-- Google Fonts for typography -->
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap" rel="stylesheet">
+</head>
+<body>
+    <div id="app-container">
+        <!-- 60% Left Side: The Chart -->
+        <div id="chart-container">
+            <div id="chart-overlay">
+                <!-- TV Chart injects here -->
+            </div>
+        </div>
+
+        <!-- 40% Right Side: The Chat/Analysis Feed -->
+        <div id="chat-container">
+            <div id="chat-header">
+                <h2>PyProphet Live Engine</h2>
+                <div class="status-indicator">
+                    <span class="dot pulse"></span>
+                    <span id="connection-status">Connecting to WebSocket...</span>
+                </div>
+            </div>
+            
+            <!-- Where analysis cards and user chats go -->
+            <div id="chat-feed">
+                <!-- Initial connection message -->
+                <div class="message system-message">
+                    <div class="message-content">
+                        <strong>System initialized.</strong> Listening for trade signals on BTC/USDT 1m.
+                    </div>
+                </div>
+            </div>
+
+            <!-- Future user input area (mocked for now) -->
+            <div id="chat-input-area">
+                <input type="text" placeholder="Command PyProphet..." disabled />
+                <button disabled>Send</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Application Logic -->
+    <script src="/static/app.js"></script>
+</body>
+</html>
