@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 
 import pandas as pd
 
-from backend.config import TICK_BUFFER_SIZE, OB_SNAPSHOT_HISTORY, HISTORICAL_CANDLES, OI_HISTORY_SIZE
+from backend.config import TICK_BUFFER_SIZE, OB_SNAPSHOT_HISTORY, HISTORICAL_CANDLES, HISTORICAL_CANDLES_5M, OI_HISTORY_SIZE
 
 
 @dataclass
@@ -19,6 +19,11 @@ class MarketState:
     # Rolling 300 closed 1m candles (populated by kline WS + warmup)
     candles_buffer: deque = field(
         default_factory=lambda: deque(maxlen=HISTORICAL_CANDLES)
+    )
+
+    # Rolling 100 closed 5m candles — HTF structural anchors for liquidation scoring
+    candles_buffer_5m: deque = field(
+        default_factory=lambda: deque(maxlen=HISTORICAL_CANDLES_5M)
     )
 
     # Latest price from kline stream
@@ -53,6 +58,12 @@ class MarketState:
         if not self.candles_buffer:
             return pd.DataFrame()
         return pd.DataFrame(list(self.candles_buffer))
+
+    def get_htf_df_5m(self) -> pd.DataFrame:
+        """Convert the 5m candle deque to a DataFrame for HTF structural scoring."""
+        if not self.candles_buffer_5m:
+            return pd.DataFrame()
+        return pd.DataFrame(list(self.candles_buffer_5m))
 
     def get_latest_orderbook(self) -> dict | None:
         """Return the most recent order book snapshot, or None if empty."""

@@ -21,6 +21,7 @@ from backend.config import (
     SPREAD_MAX_PCT,
     WEIGHT_OB_IMBALANCE, WEIGHT_TICK_MOMENTUM, WEIGHT_MICRO_SR,
     WEIGHT_CANDLE_BODY, WEIGHT_BODY_ACCEL, WEIGHT_WICK_REJECTION,
+    WEIGHT_SWEEP_BONUS,
     WEIGHT_VOLUME_CONFIRM, WEIGHT_LIQUIDATION, WEIGHT_HTF_CHANNEL,
     RAW_SCORE_TOTAL,
     STRONG_THRESHOLD, SCALP_THRESHOLD,
@@ -28,7 +29,7 @@ from backend.config import (
     EXTENDED_SL_MULT, EXTENDED_LIQ_TP_RATIO, EXTENDED_MIN_RR,
     MIN_RANGE_PCT, TICK_WINDOW_FOR_RANGE,
     SCALP_TIME_LIMIT_S, STRONG_TIME_LIMIT_S, EXTENDED_TIME_LIMIT_S,
-    LIQ_LEVERAGE_TIERS, LIQ_MAINTENANCE_MARGIN, LIQ_PROXIMITY_MAX_PCT,
+    LIQ_PROXIMITY_MAX_PCT,
     LIQ_OI_GROWTH_BONUS, LIQ_SCORE_THRESHOLD_FOR_EXTENDED,
     HTF_CHANNEL_CANDLES_1M, HTF_CHANNEL_BLOCK_UPPER, HTF_CHANNEL_BLOCK_LOWER,
     HTF_CHANNEL_BONUS_UPPER, HTF_CHANNEL_BONUS_LOWER,
@@ -120,7 +121,7 @@ class PandasScalpBrain:
 
         ob_score, ob_imbalance = self._score_ob_imbalance(state.orderbook_snapshots, direction)
         tick_score, tick_momentum = self._score_tick_momentum(state.tick_buffer, direction)
-        liq_score, liq_zones = self._score_liquidation(price, direction, state)
+        liq_score, liq_result = self._score_liquidation(price, direction, state, state.get_htf_df_5m())
         sr_score = self._score_micro_swing(df, price, direction)
         body_score = self._score_candle_body(state.partial_candle, direction)
         accel_score = self._score_body_acceleration(df, direction)
@@ -163,8 +164,8 @@ class PandasScalpBrain:
             normalized_score=normalized,
             ob_imbalance_value=ob_imbalance,
             tick_momentum_value=tick_momentum,
-            # Layer data for chart overlays
-            liq_zones=[{"type": z[0], "price": z[1], "weight": z[2], "leverage": z[3]} for z in liq_zones],
+            # Layer data for chart overlays — buy_side = swing highs, sell_side = swing lows
+            liq_zones=liq_result,   # already a dict, pass directly
             htf_channel=channel_data,
         )
 
@@ -178,12 +179,12 @@ class PandasScalpBrain:
             return ScoringDetail(outcome=OUTCOME_SCORE_BELOW_THRESHOLD, **base_detail)
 
         # ─── TARGET GENERATION ────────────────────────────────────────
-        tp, sl = self._generate_micro_targets(state.tick_buffer, price, direction, tier)
+        tp, sl = self._generate_micro_targets(state.tick_buffer, price, direction, tier, liq_result)
 
         # ─── EXTENDED TIER UPGRADE ────────────────────────────────────
         # If STRONG + liquidation score high enough, try to extend TP to liq zone
         if tier == "STRONG" and liq_score >= LIQ_SCORE_THRESHOLD_FOR_EXTENDED:
-            extended_tp = self._try_extend_tp(price, direction, tp, sl, liq_zones)
+            extended_tp = self._try_extend_tp(price, direction, tp, sl, liq_result)
             if extended_tp is not None:
                 tp = extended_tp
                 tier = "EXTENDED"
@@ -531,8 +532,37 @@ class PandasScalpBrain:
 
         score = avg_ratio * WEIGHT_WICK_REJECTION
         score = min(score, WEIGHT_WICK_REJECTION)
-        scoring_logger.info(f"  Wick Rejection   — {score:.1f}/{WEIGHT_WICK_REJECTION} pts | Ratio: {avg_ratio:.2f}")
-        return score
+
+         # ── Liquidity Sweep Bonus (new) ────────────────────────────────────
+        sweep_bonus = 0.0
+        if len(df) >= 6:
+            current = df.iloc[-1]
+            prior_5 = df.iloc[-6:-1]
+            body_bearish = current['close'] < current['open']
+            body_bullish = current['close'] > current['open']
+
+            if direction == "SHORT":
+                if current['high'] > prior_5['high'].max() and body_bearish:
+                    sweep_bonus = WEIGHT_SWEEP_BONUS
+                    scoring_logger.info(
+                        f"  Sweep Bonus      — SHORT confirmed | "
+                        f"Swept ${prior_5['high'].max():.0f}"
+                    )
+
+            elif direction == "LONG":
+                if current['low'] < prior_5['low'].min() and body_bullish:
+                    sweep_bonus = WEIGHT_SWEEP_BONUS
+                    scoring_logger.info(
+                        f"  Sweep Bonus      — LONG confirmed | "
+                        f"Swept ${prior_5['low'].min():.0f}"
+                    )
+
+        total = score + sweep_bonus
+        scoring_logger.info(
+            f"  Wick Rejection   — {score:.1f}/{WEIGHT_WICK_REJECTION} pts | "
+            f"Ratio: {avg_ratio:.2f} | Sweep bonus: {sweep_bonus:.0f}"
+        )
+        return total
 
     def _score_volume_confirmation(self, df: pd.DataFrame, direction: str) -> float:
         """
@@ -560,46 +590,152 @@ class PandasScalpBrain:
         scoring_logger.info(f"  Volume Confirm   — {score:.1f}/{WEIGHT_VOLUME_CONFIRM} pts | Ratio: {ratio:.2f}")
         return score
 
+    def _find_htf_liquidity_levels(
+        self, df: pd.DataFrame, swing_n: int = 5
+    ) -> tuple[list[float], list[float]]:
+        """
+        Identify buy-side and sell-side liquidity from swing points.
+
+        swing_n: candles required on each side to confirm a pivot.
+        With 5m candles and swing_n=5, each level is confirmed by
+        25 minutes of price action on each side — avoids noise.
+        Use swing_n=10 for stronger structural levels only.
+
+        Buy-side  = swing highs (short traders' stops sit just above these)
+        Sell-side = swing lows  (long traders' stops sit just below these)
+        """
+        buy_side:  list[float] = []
+        sell_side: list[float] = []
+
+        highs = df['high'].values
+        lows  = df['low'].values
+
+        for i in range(swing_n, len(df) - swing_n):
+            # Swing high: highest in a window of (2*swing_n + 1) candles
+            if highs[i] == highs[i - swing_n : i + swing_n + 1].max():
+                buy_side.append(float(highs[i]))
+
+            # Swing low: lowest in same window
+            if lows[i] == lows[i - swing_n : i + swing_n + 1].min():
+                sell_side.append(float(lows[i]))
+
+        return buy_side, sell_side
+
+    def _distance_to_score(self, distance_pct: float) -> float:
+        """
+        Linear decay: 1.0 at 0% distance → 0.0 at LIQ_PROXIMITY_MAX_PCT (2%).
+        Smooth — no arbitrary step tiers.
+        """
+        if distance_pct >= LIQ_PROXIMITY_MAX_PCT:
+            return 0.0
+        return 1.0 - (distance_pct / LIQ_PROXIMITY_MAX_PCT)
+
     def _score_liquidation(
-        self, price: float, direction: str, state: MarketState
-    ) -> tuple[float, list]:
+        self,
+        price:     float,
+        direction: str,
+        state:     MarketState,
+        df:        pd.DataFrame,    # 5m candles from state.get_htf_df_5m()
+    ) -> tuple[float, dict]:
         """
         Liquidation Proximity (15 pts).
-        Estimates liquidation cluster zones from common leverage tiers and scores
-        based on whether aligned zones sit in the trade's direction (magnets).
+
+        Uses HTF swing highs/lows as fixed anchors for real stop/liquidation clusters.
+        Two-sided scoring per direction:
+
+        LONG:
+          Primary   (0.6 weight) — sell-side level BELOW price.
+            A swing low below means long traders placed stops just under it.
+            Price sitting above it = those stops haven't fired = structural support.
+            The closer price is to that swept level, the stronger the bounce fuel.
+
+          Secondary (0.4 weight) — buy-side level ABOVE price.
+            An unswept swing high above = short traders' stops clustered just above it.
+            Acts as a magnet — if price approaches, those stops fire as market buys,
+            accelerating the move. Scored lower than foundation because it is a
+            future target, not a confirmed support.
+
+        SHORT:
+          Primary   (0.6 weight) — buy-side level ABOVE price  (mirror of LONG logic)
+          Secondary (0.4 weight) — sell-side level BELOW price (mirror of LONG logic)
+
+        The 0.6 / 0.4 split ensures the trade always needs a structural foundation
+        beneath/above it to score well. The secondary magnet alone cannot push the
+        score high enough to fire a signal without the foundation.
         """
-        zones = []
-        for leverage in LIQ_LEVERAGE_TIERS:
-            long_liq = price * (1 - 1 / leverage + LIQ_MAINTENANCE_MARGIN)
-            short_liq = price * (1 + 1 / leverage - LIQ_MAINTENANCE_MARGIN)
-            weight = leverage / max(LIQ_LEVERAGE_TIERS)
+        result = {
+            "buy_side":      [],     # all detected swing highs
+            "sell_side":     [],     # all detected swing lows
+            "nearest_below": None,   # closest level below price (sell-side)
+            "nearest_above": None,   # closest level above price (buy-side)
+            "below_score":   0.0,    # points contributed by the below level
+            "above_score":   0.0,    # points contributed by the above level
+            "final_score":   0.0,    # after OI bonus and cap
+        }
 
-            if abs(price - long_liq) / price < LIQ_PROXIMITY_MAX_PCT:
-                zones.append(("LONG_LIQ", long_liq, weight, leverage))
-            if abs(price - short_liq) / price < LIQ_PROXIMITY_MAX_PCT:
-                zones.append(("SHORT_LIQ", short_liq, weight, leverage))
+        # ── Step 1: Detect swing levels ───────────────────────────────────────────
+        # swing_n=5 on 5m candles = level confirmed by 25 minutes on each side.
+        # If you later add a dedicated 15m/1h HTF feed to MarketState, pass that
+        # df here instead and reduce swing_n back to 3.
+        buy_side, sell_side = self._find_htf_liquidity_levels(df, swing_n=5)
 
-        # Find aligned zones: LONG wants short liquidations ABOVE, SHORT wants long liq BELOW
-        aligned = [z for z in zones if
-            (direction == "LONG" and z[0] == "SHORT_LIQ" and z[1] > price) or
-            (direction == "SHORT" and z[0] == "LONG_LIQ" and z[1] < price)]
+        if not buy_side and not sell_side:
+            scoring_logger.info(
+                f"  Liquidation      — 0/{WEIGHT_LIQUIDATION} pts | No swing levels found"
+            )
+            return 0.0, result
 
-        if not aligned:
-            scoring_logger.info(f"  Liquidation      — 0/{WEIGHT_LIQUIDATION} pts | No aligned zones")
-            return 0.0, zones
+        result["buy_side"]  = buy_side
+        result["sell_side"] = sell_side
 
-        nearest = min(aligned, key=lambda z: abs(z[1] - price))
-        distance_pct = abs(nearest[1] - price) / price
+        # ── Step 2: Foundation score (primary — 0.6 weight) ──────────────────────
+        below_score   = 0.0
+        above_score   = 0.0
+        nearest_below = None
+        nearest_above = None
 
-        if distance_pct < 0.005:
-            score = WEIGHT_LIQUIDATION * nearest[2]
-        elif distance_pct < 0.015:
-            score = (WEIGHT_LIQUIDATION * 0.67) * nearest[2]
-        else:
-            score = (WEIGHT_LIQUIDATION * 0.33) * nearest[2]
+        if direction == "LONG":
+            # Primary: sell-side (swing lows) BELOW — structural support
+            candidates = [l for l in sell_side if l < price]
+            if candidates:
+                nearest_below = max(candidates)          # closest swing low below price
+                dist = (price - nearest_below) / price
+                below_score = self._distance_to_score(dist) * WEIGHT_LIQUIDATION * 0.6
 
-        # OI growth bonus: more open positions = more liquidation fuel
-        if len(state.oi_history) >= 5:
+            # Secondary: buy-side (swing highs) ABOVE — short-stop magnet
+            candidates = [l for l in buy_side if l > price]
+            if candidates:
+                nearest_above = min(candidates)          # closest swing high above price
+                dist = (nearest_above - price) / price
+                above_score = self._distance_to_score(dist) * WEIGHT_LIQUIDATION * 0.4
+
+        elif direction == "SHORT":
+            # Primary: buy-side (swing highs) ABOVE — structural resistance
+            candidates = [l for l in buy_side if l > price]
+            if candidates:
+                nearest_above = min(candidates)          # closest swing high above price
+                dist = (nearest_above - price) / price
+                above_score = self._distance_to_score(dist) * WEIGHT_LIQUIDATION * 0.6
+
+            # Secondary: sell-side (swing lows) BELOW — long-stop magnet
+            candidates = [l for l in sell_side if l < price]
+            if candidates:
+                nearest_below = max(candidates)          # closest swing low below price
+                dist = (price - nearest_below) / price
+                below_score = self._distance_to_score(dist) * WEIGHT_LIQUIDATION * 0.4
+
+        result["nearest_below"] = nearest_below
+        result["nearest_above"] = nearest_above
+        result["below_score"]   = round(below_score, 2)
+        result["above_score"]   = round(above_score, 2)
+
+        score = below_score + above_score
+
+        # ── Step 3: OI growth bonus ───────────────────────────────────────────────
+        # More open interest = more positions available to cascade at these levels.
+        # Applied as a multiplier only when a base score already exists —
+        # OI growth cannot manufacture a signal from zero structural evidence.
+        if score > 0 and len(state.oi_history) >= 5:
             oldest = state.oi_history[-5]
             if oldest > 0:
                 oi_trend = state.oi_history[-1] / oldest
@@ -607,12 +743,24 @@ class PandasScalpBrain:
                     score *= LIQ_OI_GROWTH_BONUS
 
         score = min(score, WEIGHT_LIQUIDATION)
+        result["final_score"] = round(score, 2)
+
+        # ── Logging ───────────────────────────────────────────────────────────────
+        below_str = (
+            f"${nearest_below:.0f} ({(price - nearest_below) / price * 100:.2f}%) "
+            f"[{below_score:.1f}pt]"
+            if nearest_below else "none"
+        )
+        above_str = (
+            f"${nearest_above:.0f} ({(nearest_above - price) / price * 100:.2f}%) "
+            f"[{above_score:.1f}pt]"
+            if nearest_above else "none"
+        )
         scoring_logger.info(
             f"  Liquidation      — {score:.1f}/{WEIGHT_LIQUIDATION} pts | "
-            f"Nearest: ${nearest[1]:.0f} ({distance_pct*100:.2f}%) | "
-            f"Zones: {len(aligned)} aligned / {len(zones)} total"
+            f"Below: {below_str} | Above: {above_str}"
         )
-        return score, zones
+        return score, result
 
     def _score_htf_channel(self, df: pd.DataFrame, price: float, direction: str) -> tuple[float, dict | None]:
         """
@@ -700,20 +848,40 @@ class PandasScalpBrain:
     # ═══════════════════════════════════════════════════════════════════
 
     def _generate_micro_targets(
-        self, tick_buffer: deque, entry: float, direction: str, tier: str
+        self,
+        tick_buffer: deque,
+        entry:       float,
+        direction:   str,
+        tier:        str,
+        liq_result:  dict,
     ) -> tuple[float, float]:
-        """Micro-range TP/SL based on recent tick volatility."""
+        """
+        TP/SL generation using tick volatility as the floor and liquidation
+        structure as the anchor.
+
+        Priority:
+          1. Structural TP — nearest swing high above (LONG) or swing low below (SHORT),
+             placed at EXTENDED_LIQ_TP_RATIO (80%) of the distance to avoid setting TP
+             directly at a defended level.
+          2. Structural SL — nearest swing low below (LONG) or swing high above (SHORT),
+             placed 0.05% beyond the level so a single wick doesn't stop out.
+          3. RR validation — structural targets only accepted if RR >= EXTENDED_MIN_RR.
+          4. Wick-out guard — structural SL rejected if tighter than 30% of micro_range
+             (prevents SL being so close that normal candle noise triggers it).
+          5. Tick-based fallback — used for TP or SL individually if structural
+             equivalent fails any check. Not an all-or-nothing fallback.
+        """
+        # ── Tick-based floor ──────────────────────────────────────────────────────
         ticks = list(tick_buffer)
         if len(ticks) >= TICK_WINDOW_FOR_RANGE:
             recent_prices = [t["price"] for t in ticks[-TICK_WINDOW_FOR_RANGE:]]
         else:
             recent_prices = [t["price"] for t in ticks]
 
-        if not recent_prices:
-            micro_range = entry * MIN_RANGE_PCT
-        else:
-            micro_range = max(recent_prices) - min(recent_prices)
-
+        micro_range = (
+            max(recent_prices) - min(recent_prices)
+            if recent_prices else entry * MIN_RANGE_PCT
+        )
         micro_range = max(micro_range, entry * MIN_RANGE_PCT)
 
         if tier == "STRONG":
@@ -721,52 +889,100 @@ class PandasScalpBrain:
         else:
             tp_mult, sl_mult = SCALP_TP_MULT, SCALP_SL_MULT
 
+        # Tick-based baseline — used as fallback for either TP or SL
         if direction == "LONG":
-            tp = entry + (micro_range * tp_mult)
-            sl = entry - (micro_range * sl_mult)
+            base_tp = entry + (micro_range * tp_mult)
+            base_sl = entry - (micro_range * sl_mult)
         else:
-            tp = entry - (micro_range * tp_mult)
-            sl = entry + (micro_range * sl_mult)
+            base_tp = entry - (micro_range * tp_mult)
+            base_sl = entry + (micro_range * sl_mult)
 
-        return tp, sl
+        buy_side  = liq_result.get("buy_side",  [])
+        sell_side = liq_result.get("sell_side", [])
 
-    def _try_extend_tp(
-        self, entry: float, direction: str, base_tp: float, base_sl: float,
-        liq_zones: list
-    ) -> float | None:
-        """
-        Attempt to extend TP to a nearby liquidation zone for EXTENDED tier.
-        Returns the extended TP price, or None if extension isn't viable.
-        """
-        # Find aligned liq zones beyond the base TP
-        beyond_tp = [z for z in liq_zones if
-            (direction == "LONG" and z[0] == "SHORT_LIQ" and z[1] > base_tp) or
-            (direction == "SHORT" and z[0] == "LONG_LIQ" and z[1] < base_tp)]
+        # No structural data — return tick-based immediately
+        if not buy_side and not sell_side:
+            scoring_logger.info(
+                f"  Targets          — TP: {base_tp:.2f} | SL: {base_sl:.2f} | "
+                f"Method: tick_only (no structural levels)"
+            )
+            return base_tp, base_sl
 
-        if not beyond_tp:
-            return None
+        # ── Structural TP ─────────────────────────────────────────────────────────
+        # LONG TP target: nearest swing high above entry.
+        #   Shorts have stops just above this level. When price breaks through,
+        #   those stops fire as market buys — cascading the move further.
+        #   Place at 80% of the distance so TP is hit before the level itself
+        #   is fully defended by the remaining shorts.
+        #
+        # SHORT TP target: nearest swing low below entry (mirror logic).
+        structural_tp = None
 
-        nearest_liq = min(beyond_tp, key=lambda z: abs(z[1] - entry))
-        liq_distance = abs(nearest_liq[1] - entry)
-
-        # Set TP at EXTENDED_LIQ_TP_RATIO (80%) of the distance to the liq zone
         if direction == "LONG":
-            extended_tp = entry + (liq_distance * EXTENDED_LIQ_TP_RATIO)
-        else:
-            extended_tp = entry - (liq_distance * EXTENDED_LIQ_TP_RATIO)
+            tp_candidates = [l for l in buy_side if l > entry]
+            if tp_candidates:
+                nearest_above = min(tp_candidates)
+                structural_tp = entry + (nearest_above - entry) * EXTENDED_LIQ_TP_RATIO
 
-        # Recalculate SL for extended tier
-        micro_range = abs(base_tp - entry)  # use original micro range
+        else:
+            tp_candidates = [l for l in sell_side if l < entry]
+            if tp_candidates:
+                nearest_below = max(tp_candidates)
+                structural_tp = entry - (entry - nearest_below) * EXTENDED_LIQ_TP_RATIO
+
+        # ── Structural SL ─────────────────────────────────────────────────────────
+        # LONG SL anchor: nearest swing low below entry.
+        #   Place SL 0.05% below it — if price closes below this swing low,
+        #   the support structure is broken and the trade thesis is invalid.
+        #
+        # SHORT SL anchor: nearest swing high above entry (mirror logic).
+        structural_sl = None
+
         if direction == "LONG":
-            extended_sl = entry - (micro_range * EXTENDED_SL_MULT)
+            sl_candidates = [l for l in sell_side if l < entry]
+            if sl_candidates:
+                nearest_below = max(sl_candidates)
+                structural_sl = nearest_below * (1 - 0.0005)
+
         else:
-            extended_sl = entry + (micro_range * EXTENDED_SL_MULT)
+            sl_candidates = [l for l in buy_side if l > entry]
+            if sl_candidates:
+                nearest_above = min(sl_candidates)
+                structural_sl = nearest_above * (1 + 0.0005)
 
-        # Validate risk:reward
-        sl_distance = abs(entry - extended_sl)
-        tp_distance = abs(extended_tp - entry)
+        # ── Select final TP ───────────────────────────────────────────────────────
+        # Use structural TP only if RR >= EXTENDED_MIN_RR when combined with
+        # whichever SL will be used. Falls back to tick-based TP individually.
+        final_tp = base_tp
+        tp_method = "tick_based"
 
-        if sl_distance == 0 or tp_distance / sl_distance < EXTENDED_MIN_RR:
-            return None
+        if structural_tp is not None:
+            sl_for_rr = structural_sl if structural_sl is not None else base_sl
+            sl_dist   = abs(entry - sl_for_rr)
+            tp_dist   = abs(structural_tp - entry)
 
-        return extended_tp
+            if sl_dist > 0 and tp_dist / sl_dist >= EXTENDED_MIN_RR:
+                final_tp  = structural_tp
+                tp_method = "structural"
+
+        # ── Select final SL ───────────────────────────────────────────────────────
+        # Use structural SL only if it is not tighter than 30% of micro_range.
+        # Below that threshold, a single candle wick stops the trade out before
+        # the setup has time to develop — tick-based SL is safer in that case.
+        final_sl = base_sl
+        sl_method = "tick_based"
+
+        if structural_sl is not None:
+            min_sl_dist = micro_range * 0.3
+            if abs(entry - structural_sl) >= min_sl_dist:
+                final_sl  = structural_sl
+                sl_method = "structural"
+
+        scoring_logger.info(
+            f"  Targets          — TP: {final_tp:.2f} ({tp_method}) | "
+            f"SL: {final_sl:.2f} ({sl_method}) | "
+            f"RR: {abs(final_tp - entry) / abs(entry - final_sl):.2f}"
+            if abs(entry - final_sl) > 0 else
+            f"  Targets          — TP: {final_tp:.2f} | SL: {final_sl:.2f} | RR: N/A"
+        )
+        return final_tp, final_sl

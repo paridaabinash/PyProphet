@@ -78,6 +78,7 @@ WEIGHT_MICRO_SR = 12
 WEIGHT_CANDLE_BODY = 10
 WEIGHT_BODY_ACCEL = 8
 WEIGHT_WICK_REJECTION = 8
+WEIGHT_SWEEP_BONUS = 15
 WEIGHT_VOLUME_CONFIRM = 7
 WEIGHT_HTF_CHANNEL = 5
 RAW_SCORE_TOTAL = 110
@@ -110,9 +111,7 @@ HTF_EMA_LENGTH = 200
 HTF_EMA_CANDLES = 250
 
 # ─── LIQUIDATION ESTIMATION ─────────────────────────────────────────
-LIQ_LEVERAGE_TIERS = [10, 25, 50, 100, 125]
-LIQ_MAINTENANCE_MARGIN = 0.004    # Binance BTC maintenance margin rate
-LIQ_PROXIMITY_MAX_PCT = 0.03     # Only consider zones within 3% of price
+LIQ_PROXIMITY_MAX_PCT = 0.02     # Only consider swing levels within 2% of price
 LIQ_OI_GROWTH_BONUS = 1.3        # Score multiplier when OI is growing 2%+
 LIQ_SCORE_THRESHOLD_FOR_EXTENDED = 10  # Min liquidation score to qualify for EXTENDED tier
 
@@ -133,8 +132,12 @@ HTF_CHANNEL_BONUS_LOWER = 0.3    # Full bonus for LONG below this
 BINANCE_WS_BASE = "wss://stream.binance.com:9443/ws"
 BINANCE_TESTNET_WS_BASE = "wss://testnet.binance.vision/ws"
 KLINE_WS_URL = f"{BINANCE_WS_BASE}/{SYMBOL.lower()}@kline_{KLINE_INTERVAL}"
+KLINE_5M_WS_URL = f"{BINANCE_WS_BASE}/{SYMBOL.lower()}@kline_5m"
 ORDERBOOK_WS_URL = f"{BINANCE_WS_BASE}/{SYMBOL.lower()}@depth5@100ms"
 BINANCE_REST_URL = "https://api.binance.com/api/v3/klines"
+
+# ─── HTF 5M CANDLES ──────────────────────────────────────────────────
+HISTORICAL_CANDLES_5M = 100      # 100 × 5m = ~8.3 hours of structural context
 
 # ─── LIFECYCLE ────────────────────────────────────────────────────────
 LIFECYCLE_POLL_FAST_S = 2

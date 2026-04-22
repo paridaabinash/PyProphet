@@ -12,8 +12,8 @@ from datetime import datetime
 
 from sqlalchemy import select, func
 from backend.config import (
-    SYMBOL, KLINE_INTERVAL, HISTORICAL_CANDLES,
-    KLINE_WS_URL, ORDERBOOK_WS_URL, BINANCE_REST_URL,
+    SYMBOL, KLINE_INTERVAL, HISTORICAL_CANDLES, HISTORICAL_CANDLES_5M,
+    KLINE_WS_URL, KLINE_5M_WS_URL, ORDERBOOK_WS_URL, BINANCE_REST_URL,
     SCORING_THROTTLE_S, HTF_EMA_CACHE_TTL_S, HTF_EMA_LENGTH, HTF_EMA_CANDLES,
     get_brain_mode, get_exchange_mode,
     TRADE_AMOUNT_USDT, MAX_CONCURRENT_TRADES,
@@ -34,43 +34,53 @@ market_state = MarketState()
 
 # ─── Historical Warm-up ──────────────────────────────────────────────────────
 
-def fetch_historical_warmup(max_retries: int = 5):
-    """Fetches the last 300 candles to populate the deque on startup."""
+def fetch_klines(symbol: str, interval: str, limit: int, max_retries: int = 5) -> list:
+    """Fetches klines from Binance REST API with retry logic. Returns raw kline rows."""
     for attempt in range(1, max_retries + 1):
         try:
-            logger.info(f"[Warmup] Attempt {attempt}/{max_retries} — Fetching {SYMBOL} candles...")
-            params = {
-                "symbol": SYMBOL,
-                "interval": KLINE_INTERVAL,
-                "limit": HISTORICAL_CANDLES
-            }
+            params = {"symbol": symbol, "interval": interval, "limit": limit}
             response = requests.get(BINANCE_REST_URL, params=params, timeout=15)
             response.raise_for_status()
-
-            data = response.json()
-            for k in data:
-                candle = {
-                    "timestamp": pd.to_datetime(k[0], unit='ms'),
-                    "open": float(k[1]),
-                    "high": float(k[2]),
-                    "low": float(k[3]),
-                    "close": float(k[4]),
-                    "volume": float(k[5])
-                }
-                market_state.candles_buffer.append(candle)
-
-            logger.info(f"[Warmup] Successfully loaded {len(market_state.candles_buffer)} candles.")
-            return
-
+            return response.json()
         except Exception as e:
             wait_time = 2 ** attempt
-            logger.error(f"[Warmup] Attempt {attempt} failed: {e}")
+            logger.error(f"[fetch_klines] Attempt {attempt}/{max_retries} failed ({interval}): {e}")
             if attempt < max_retries:
-                logger.info(f"[Warmup] Retrying in {wait_time}s...")
                 import time as _time
                 _time.sleep(wait_time)
-            else:
-                logger.critical(f"[Warmup] All {max_retries} attempts failed. Starting with EMPTY deque!")
+    logger.critical(f"[fetch_klines] All {max_retries} attempts failed for {symbol} {interval}.")
+    return []
+
+
+def fetch_historical_warmup(max_retries: int = 5):
+    """Fetches 1m and 5m candles concurrently to populate both deques on startup."""
+    # ── 1m candles (300 bars) ─────────────────────────────────────────────────
+    logger.info(f"[Warmup] Fetching {HISTORICAL_CANDLES} × 1m candles for {SYMBOL}...")
+    rows_1m = fetch_klines(SYMBOL, KLINE_INTERVAL, HISTORICAL_CANDLES, max_retries)
+    for k in rows_1m:
+        market_state.candles_buffer.append({
+            "timestamp": pd.to_datetime(k[0], unit='ms'),
+            "open":  float(k[1]),
+            "high":  float(k[2]),
+            "low":   float(k[3]),
+            "close": float(k[4]),
+            "volume": float(k[5]),
+        })
+    logger.info(f"[Warmup] 1m loaded: {len(market_state.candles_buffer)} candles.")
+
+    # ── 5m candles (100 bars ≈ 8.3 hours of HTF structure) ───────────────────
+    logger.info(f"[Warmup] Fetching {HISTORICAL_CANDLES_5M} × 5m candles for {SYMBOL}...")
+    rows_5m = fetch_klines(SYMBOL, "5m", HISTORICAL_CANDLES_5M, max_retries)
+    for k in rows_5m:
+        market_state.candles_buffer_5m.append({
+            "timestamp": pd.to_datetime(k[0], unit='ms'),
+            "open":  float(k[1]),
+            "high":  float(k[2]),
+            "low":   float(k[3]),
+            "close": float(k[4]),
+            "volume": float(k[5]),
+        })
+    logger.info(f"[Warmup] 5m loaded: {len(market_state.candles_buffer_5m)} candles.")
 
 
 # ─── 1H EMA Cache Loop ───────────────────────────────────────────────────────
@@ -190,6 +200,42 @@ async def _broadcast_indicators(candle_open_time_ms: int):
 
     except Exception as e:
         logger.error(f"[Indicators] Failed to generate: {e}")
+
+
+# ─── 5m Kline WebSocket Stream ───────────────────────────────────────────────
+
+async def kline_5m_ws():
+    """Listens to the 5m kline stream. Appends closed 5m candles to candles_buffer_5m.
+    These are the HTF structural anchors consumed by _score_liquidation (swing pivot
+    detection) — higher timeframe means fewer false pivots than 1m alone."""
+    while True:
+        try:
+            async with websockets.connect(KLINE_5M_WS_URL) as ws:
+                logger.info(f"[5m Kline WS] Connected: {KLINE_5M_WS_URL}")
+                while True:
+                    msg = await ws.recv()
+                    data = json.loads(msg)
+                    kline = data['k']
+
+                    # Only append on candle close — partial 5m bars are not useful here
+                    if kline['x']:
+                        new_candle = {
+                            "timestamp": pd.to_datetime(kline['t'], unit='ms'),
+                            "open":  float(kline['o']),
+                            "high":  float(kline['h']),
+                            "low":   float(kline['l']),
+                            "close": float(kline['c']),
+                            "volume": float(kline['v']),
+                        }
+                        market_state.candles_buffer_5m.append(new_candle)
+                        logger.debug(
+                            f"[5m Candle] {new_candle['timestamp']} | "
+                            f"Close: {new_candle['close']}"
+                        )
+
+        except Exception as e:
+            logger.error(f"[5m Kline WS] Error: {e}. Reconnecting in 5s...")
+            await asyncio.sleep(5)
 
 
 # ─── Order Book WebSocket Stream ─────────────────────────────────────────────
@@ -324,29 +370,22 @@ async def _broadcast_layer_update(detail: ScoringDetail):
             "timestamp": time.time(),
         }
 
-        # Liquidation zones — top 3 nearest per direction
-        if detail.liq_zones:
+        # Structural liquidity levels — buy_side = swing highs, sell_side = swing lows.
+        # Send nearest 5 of each so the chart can draw horizontal lines at each level.
+        if detail.liq_zones and isinstance(detail.liq_zones, dict):
             price = detail.current_price
-            long_zones = sorted(
-                [z for z in detail.liq_zones if z["type"] == "LONG_LIQ"],
-                key=lambda z: abs(z["price"] - price)
-            )[:3]
-            short_zones = sorted(
-                [z for z in detail.liq_zones if z["type"] == "SHORT_LIQ"],
-                key=lambda z: abs(z["price"] - price)
-            )[:3]
+            buy_side  = detail.liq_zones.get("buy_side",  [])
+            sell_side = detail.liq_zones.get("sell_side", [])
 
-            serialized_zones = []
-            for z in long_zones + short_zones:
-                proximity_pct = round(abs(z["price"] - price) / price * 100, 3)
-                serialized_zones.append({
-                    "type": z["type"],
-                    "price": round(z["price"], 2),
-                    "leverage": z["leverage"],
-                    "weight": round(z["weight"], 3),
-                    "proximity_pct": proximity_pct,
-                })
-            payload["liq_zones"] = serialized_zones
+            nearest_buys = sorted(buy_side,  key=lambda p: abs(p - price))[:5]
+            nearest_sells = sorted(sell_side, key=lambda p: abs(p - price))[:5]
+
+            payload["liq_zones"] = {
+                "buy_side":      [round(p, 2) for p in nearest_buys],
+                "sell_side":     [round(p, 2) for p in nearest_sells],
+                "nearest_below": detail.liq_zones.get("nearest_below"),
+                "nearest_above": detail.liq_zones.get("nearest_above"),
+            }
 
         # HTF Trend Channel
         if detail.htf_channel:
@@ -501,6 +540,7 @@ async def binance_ws_ingestion():
 
     await asyncio.gather(
         kline_ws(),
+        kline_5m_ws(),
         orderbook_ws(),
         scoring_loop(),
         oi_cache_loop(),
