@@ -73,7 +73,7 @@ class PandasScalpBrain:
 
         direction, mt_counts = self._gate_micro_trend(df)
         if direction is None:
-            scoring_logger.info("  [RESULT] Layer 1 KILLED — No clear micro trend")
+            scoring_logger.info("  [RESULT] Layer 1 KILLED — No clear micro trend❌")
             return ScoringDetail(
                 outcome=OUTCOME_GATE_MICRO_TREND,
                 current_price=price,
@@ -85,7 +85,7 @@ class PandasScalpBrain:
 
         vol_passed, vol_ratio = self._gate_volatility(df)
         if not vol_passed:
-            scoring_logger.info("  [RESULT] Layer 1 KILLED — Volatility out of range")
+            scoring_logger.info("  [RESULT] Layer 1 KILLED — Volatility out of range❌")
             return ScoringDetail(
                 outcome=OUTCOME_GATE_VOLATILITY,
                 current_price=price,
@@ -99,7 +99,7 @@ class PandasScalpBrain:
 
         spread_passed, spread_pct = self._gate_spread(state.orderbook_snapshots)
         if not spread_passed:
-            scoring_logger.info("  [RESULT] Layer 1 KILLED — Spread too wide")
+            scoring_logger.info("  [RESULT] Layer 1 KILLED — Spread too wide❌")
             return ScoringDetail(
                 outcome=OUTCOME_GATE_SPREAD,
                 current_price=price,
@@ -112,7 +112,7 @@ class PandasScalpBrain:
                 gate_spread_pct=spread_pct,
             )
 
-        scoring_logger.info(f"  [RESULT] Layer 1 PASSED — Direction: {direction}")
+        scoring_logger.info(f"  [RESULT] Layer 1 PASSED — Direction: {direction} {direction == 'LONG' and '↑' or '↓'} Vol Ratio: {vol_ratio:.2f} Spread: {spread_pct:.4f}% ✅")
 
         # ─── LAYER 2: SCORING ENGINE ──────────────────────────────────
         scoring_logger.info("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
@@ -127,11 +127,10 @@ class PandasScalpBrain:
         accel_score = self._score_body_acceleration(df, direction)
         wick_score = self._score_wick_rejection(df, direction)
         volume_score = self._score_volume_confirmation(df, direction)
-        channel_score, channel_data = self._score_htf_channel(df, price, direction)
 
         raw_total = (
             ob_score + tick_score + liq_score + sr_score + body_score +
-            accel_score + wick_score + volume_score + channel_score
+            accel_score + wick_score + volume_score
         )
         normalized = (raw_total / RAW_SCORE_TOTAL) * 100
 
@@ -159,14 +158,12 @@ class PandasScalpBrain:
             score_body_accel=accel_score,
             score_wick_rejection=wick_score,
             score_volume_confirm=volume_score,
-            score_htf_channel=channel_score,
             raw_total=raw_total,
             normalized_score=normalized,
             ob_imbalance_value=ob_imbalance,
             tick_momentum_value=tick_momentum,
             # Layer data for chart overlays — buy_side = swing highs, sell_side = swing lows
             liq_zones=liq_result,   # already a dict, pass directly
-            htf_channel=channel_data,
         )
 
         # ─── TIER CLASSIFICATION ──────────────────────────────────────
@@ -179,18 +176,16 @@ class PandasScalpBrain:
             return ScoringDetail(outcome=OUTCOME_SCORE_BELOW_THRESHOLD, **base_detail)
 
         # ─── TARGET GENERATION ────────────────────────────────────────
-        tp, sl = self._generate_micro_targets(state.tick_buffer, price, direction, tier, liq_result)
+        tp, sl, tp_method = self._generate_micro_targets(state.tick_buffer, price, direction, tier, liq_result)
 
         # ─── EXTENDED TIER UPGRADE ────────────────────────────────────
         # If STRONG + liquidation score high enough, try to extend TP to liq zone
         if tier == "STRONG" and liq_score >= LIQ_SCORE_THRESHOLD_FOR_EXTENDED:
-            extended_tp = self._try_extend_tp(price, direction, tp, sl, liq_result)
-            if extended_tp is not None:
-                tp = extended_tp
+             if tp_method == "structural":
                 tier = "EXTENDED"
                 scoring_logger.info(
                     f"  [TIER UPGRADE] STRONG → EXTENDED | "
-                    f"TP extended to {tp:.2f} (liquidation target)"
+                    f"Structural TP at {tp:.2f}"
                 )
 
         # ─── SAFETY CHECKS ───────────────────────────────────────────
@@ -217,7 +212,7 @@ class PandasScalpBrain:
         reason = (
             f"OB:{ob_score:.0f} Tick:{tick_score:.0f} Liq:{liq_score:.0f} "
             f"SR:{sr_score:.0f} Body:{body_score:.0f} Accel:{accel_score:.0f} "
-            f"Wick:{wick_score:.0f} Vol:{volume_score:.0f} Chan:{channel_score:.0f}"
+            f"Wick:{wick_score:.0f} Vol:{volume_score:.0f}"
         )
 
         if not replay_mode:
@@ -761,88 +756,7 @@ class PandasScalpBrain:
             f"Below: {below_str} | Above: {above_str}"
         )
         return score, result
-
-    def _score_htf_channel(self, df: pd.DataFrame, price: float, direction: str) -> tuple[float, dict | None]:
-        """
-        HTF Trend Channel Position (5 pts).
-        Fits a linear regression to recent 1m candles (simulating a 15m channel)
-        and scores based on where price sits in the channel.
-        LONG near bottom = good. SHORT near top = good.
-        Can also BLOCK trades at channel extremes.
-
-        Returns (score, channel_data) where channel_data contains the band geometry.
-        """
-        if len(df) < HTF_CHANNEL_CANDLES_1M:
-            scoring_logger.info(f"  HTF Channel      — 0/{WEIGHT_HTF_CHANNEL} pts | Insufficient data")
-            return 0.0, None
-
-        closes = df.tail(HTF_CHANNEL_CANDLES_1M)['close'].values
-        x = np.arange(len(closes))
-
-        try:
-            coeffs = np.polyfit(x, closes, 1)
-            slope, intercept = coeffs[0], coeffs[1]
-        except (np.linalg.LinAlgError, ValueError):
-            scoring_logger.info(f"  HTF Channel      — 0/{WEIGHT_HTF_CHANNEL} pts | Regression failed")
-            return 0.0, None
-
-        fitted = slope * x + intercept
-        residuals = closes - fitted
-        std = np.std(residuals)
-
-        if std == 0:
-            scoring_logger.info(f"  HTF Channel      — 0/{WEIGHT_HTF_CHANNEL} pts | Zero std")
-            return 0.0, None
-
-        # Project channel boundaries to current bar
-        current_fit = slope * len(closes) + intercept
-        upper = current_fit + 2 * std
-        lower = current_fit - 2 * std
-
-        # Build channel geometry for chart overlay
-        channel_data = {
-            "upper": round(float(upper), 2),
-            "lower": round(float(lower), 2),
-            "midline": round(float(current_fit), 2),
-            "slope": round(float(slope), 4),
-        }
-
-        channel_range = upper - lower
-        if channel_range == 0:
-            return 0.0, channel_data
-
-        position = (price - lower) / channel_range
-        position = max(0.0, min(1.0, position))
-
-        if direction == "LONG":
-            if position > HTF_CHANNEL_BLOCK_UPPER:
-                scoring_logger.info(
-                    f"  HTF Channel      — 0/{WEIGHT_HTF_CHANNEL} pts | "
-                    f"LONG blocked at top ({position:.2f})"
-                )
-                return 0.0, channel_data
-            elif position < HTF_CHANNEL_BONUS_LOWER:
-                score = WEIGHT_HTF_CHANNEL
-            else:
-                score = WEIGHT_HTF_CHANNEL * 0.5
-        else:  # SHORT
-            if position < HTF_CHANNEL_BLOCK_LOWER:
-                scoring_logger.info(
-                    f"  HTF Channel      — 0/{WEIGHT_HTF_CHANNEL} pts | "
-                    f"SHORT blocked at bottom ({position:.2f})"
-                )
-                return 0.0, channel_data
-            elif position > HTF_CHANNEL_BONUS_UPPER:
-                score = WEIGHT_HTF_CHANNEL
-            else:
-                score = WEIGHT_HTF_CHANNEL * 0.5
-
-        scoring_logger.info(
-            f"  HTF Channel      — {score:.1f}/{WEIGHT_HTF_CHANNEL} pts | "
-            f"Position: {position:.2f} | Slope: {slope:.2f}/bar"
-        )
-        return score, channel_data
-
+    
     # ═══════════════════════════════════════════════════════════════════
     # TARGET GENERATION
     # ═══════════════════════════════════════════════════════════════════
@@ -985,4 +899,4 @@ class PandasScalpBrain:
             if abs(entry - final_sl) > 0 else
             f"  Targets          — TP: {final_tp:.2f} | SL: {final_sl:.2f} | RR: N/A"
         )
-        return final_tp, final_sl
+        return final_tp, final_sl, tp_method
