@@ -1,0 +1,10 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(curl -s http://localhost:4200/main.js)",
+      "Bash(python -c \"from backend.api import backtest_v2; print\\('IMPORT_OK'\\); print\\([r for r in dir\\(backtest_v2\\) if not r.startswith\\('_'\\)][:20]\\)\")",
+      "Bash(python -c \"from backend.main import app; routes = [r.path for r in app.routes if hasattr\\(r, 'path'\\)]; print\\('\\\\n'.join\\(sorted\\(p for p in routes if 'backtest' in p or 'v2' in p\\)\\)\\)\")",
+      "Bash(npx tsc *)"
+    ]
+  }
+}

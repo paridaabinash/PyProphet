@@ -1,696 +1,766 @@
 import { Component, OnInit, OnDestroy, ChangeDetectionStrategy, ChangeDetectorRef } from '@angular/core';
 import { CommonModule } from '@angular/common';
+import { FormsModule } from '@angular/forms';
+import { Subscription } from 'rxjs';
+import { BacktestStore, ReportFilter } from '../core/stores/backtest.store';
+import { API_BASE } from '../core/http/api-client';
 
 /**
- * Backtest Analysis Tab — Section 16 Report Viewer.
+ * Backtest tab — v2 nine-stage empirical analysis.
  *
- * Fetches the aggregator report from /api/backtest/report and renders
- * Sections A-D matching the Architecture.md specification.
- * Also shows backtest sessions list and event drill-down.
+ * Renders the composite report from /api/backtest/v2/report and the static
+ * reference snapshots (config.py, engagement plan) from the v2 static endpoints.
  */
 
-const COMP_LABELS: Record<string, string> = {
-  ob_imbalance_pts:  'OB Imbalance',
-  tick_momentum_pts: 'Tick Momentum',
-  micro_sr_pts:      'Micro S/R',
-  body_pressure_pts: 'Candle Body',
-  body_accel_pts:    'Body Accel',
-  wick_rejection_pts:'Wick Rejection',
-  volume_confirm_pts:'Volume Confirm',
-  consec_closes_pts: 'Consecutive',
-  round_numbers_pts: 'Round Number',
-  engulfing_bonus_pts:'Engulf/Inside',
+const COMPONENT_LABELS: Record<string, string> = {
+  ob_pressure:      'OB Pressure',
+  ob_delta_flow:    'OB Delta Flow',
+  tick_aggression:  'Tick Aggression',
+  trade_size_skew:  'Trade Size Skew',
+  spoof:            'Spoof Penalty',
+  liquidation:      'Liquidation',
+  sweep:            'Sweep',
 };
 
 @Component({
   selector: 'app-backtest',
   standalone: true,
-  imports: [CommonModule],
+  imports: [CommonModule, FormsModule],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
 <div class="bt-root">
 
-  <!-- ── HEADER ─────────────────────────────────────────── -->
+  <!-- ── HEADER + FILTERS ─────────────────────────────────── -->
   <div class="bt-header">
-    <span class="bt-title">BACKTEST &amp; ALGORITHM IMPROVEMENT</span>
-    <button class="refresh-btn" (click)="loadReport()" [disabled]="loading">
-      {{ loading ? 'Generating Report…' : '↻ Generate Report' }}
-    </button>
-  </div>
-
-  <!-- ── NO DATA STATE ──────────────────────────────────── -->
-  <div *ngIf="report?.status === 'no_data'" class="empty-state">
-    {{ report.message }}
-  </div>
-
-  <!-- ── SUMMARY BAR ────────────────────────────────────── -->
-  <div class="summary-bar" *ngIf="report?.status === 'ok'">
-    <div class="stat-card">
-      <span class="stat-val">{{ report.summary.total_events }}</span>
-      <span class="stat-lbl">Total Events</span>
-    </div>
-    <div class="stat-card green">
-      <span class="stat-val">{{ report.summary.tp_count }}</span>
-      <span class="stat-lbl">Would TP</span>
-    </div>
-    <div class="stat-card red">
-      <span class="stat-val">{{ report.summary.sl_count }}</span>
-      <span class="stat-lbl">Would SL</span>
-    </div>
-    <div class="stat-card">
-      <span class="stat-val">{{ report.summary.overall_tp_rate }}%</span>
-      <span class="stat-lbl">TP Rate</span>
-    </div>
-    <div class="stat-card orange">
-      <span class="stat-val">{{ report.summary.missed_opp_events }}</span>
-      <span class="stat-lbl">Missed Opps</span>
-    </div>
-    <div class="stat-card blue">
-      <span class="stat-val">{{ report.summary.sl_autopsy_events }}</span>
-      <span class="stat-lbl">SL Autopsies</span>
-    </div>
-    <div class="stat-card" style="border-color: #7c3aed">
-      <span class="stat-val" style="color: #a78bfa">{{ report.summary.near_miss_events || 0 }}</span>
-      <span class="stat-lbl">Near Misses</span>
-    </div>
-    <div class="stat-card">
-      <span class="stat-val">{{ report.summary.sessions_analysed }}</span>
-      <span class="stat-lbl">Sessions</span>
+    <span class="bt-title">BACKTEST · V2 NINE-STAGE EMPIRICAL ANALYSIS</span>
+    <div class="filter-row">
+      <label>From <input type="datetime-local" [(ngModel)]="fromInput"></label>
+      <label>To <input type="datetime-local" [(ngModel)]="toInput"></label>
+      <label>Brain
+        <select [(ngModel)]="brainInput">
+          <option value="pandas">pandas</option>
+          <option value="claude">claude</option>
+        </select>
+      </label>
+      <label>Exchange
+        <select [(ngModel)]="exchangeInput">
+          <option value="testnet">testnet</option>
+          <option value="live">live</option>
+        </select>
+      </label>
+      <label class="check">
+        <input type="checkbox" [(ngModel)]="includeAllSnapshots">
+        <span>incl. snapshots_all.csv (Export 2B — Stage 8)</span>
+      </label>
+      <button class="run-btn" (click)="runReport()" [disabled]="loading || downloading">
+        {{ loading ? 'Running…' : '▶ Run Report' }}
+      </button>
+      <button class="dl-btn" (click)="downloadZip()"
+              [disabled]="loading || downloading"
+              title="Download analysis_data.zip (trades.csv, snapshots_signals.csv, btcusdt_1m.csv, context.json) per the engagement plan">
+        {{ downloading ? 'Building ZIP…' : '⤓ Download ZIP' }}
+      </button>
     </div>
   </div>
 
-  <ng-container *ngIf="report?.status === 'ok'">
+  <div *ngIf="error" class="error-banner">{{ error }}</div>
+  <div *ngIf="exportError" class="error-banner">{{ exportError }}</div>
 
-    <!-- ── SECTION A: STRONG SIGNALS ──────────────────────── -->
-    <div class="panel section-a">
-      <div class="panel-header section-header-a">
-        <span>SECTION A — STRONG SIGNALS (ACTION RECOMMENDED)</span>
+  <ng-container *ngIf="report">
+    <div class="meta-bar">
+      <span><strong>Window:</strong> {{ report.meta.window_start | slice:0:16 }} → {{ report.meta.window_end | slice:0:16 }}</span>
+      <span><strong>Brain:</strong> {{ report.meta.brain }} / {{ report.meta.exchange }}</span>
+      <span><strong>Klines:</strong> {{ report.meta.klines_fetched }}</span>
+      <span><strong>Elapsed:</strong> {{ report.meta.elapsed_s }}s</span>
+    </div>
+
+    <!-- ── STAGE 1 — Sanity ────────────────────────────────── -->
+    <section class="panel" *ngIf="report.stage1 as s1">
+      <header class="panel-header st-1">STAGE 1 — SANITY &amp; SAMPLE SIZE</header>
+      <div class="panel-body" *ngIf="s1.verdict !== 'NO_DATA'; else noData">
+        <div class="kpis">
+          <div class="kpi"><span class="v">{{ s1.total_trades }}</span><span class="l">Trades</span></div>
+          <div class="kpi"><span class="v">{{ s1.total_snapshots }}</span><span class="l">Snapshots</span></div>
+          <div class="kpi"><span class="v">{{ s1.snapshots_with_signal }}</span><span class="l">w/ Signal</span></div>
+          <div class="kpi"><span class="v">{{ s1.window_days }}</span><span class="l">Window Days</span></div>
+          <div class="kpi"><span class="v">{{ s1.calendar_days_covered }}</span><span class="l">Cal Days Used</span></div>
+          <div class="kpi"><span class="v">{{ s1.trades_per_active_hour }}</span><span class="l">Trades / Hr</span></div>
+          <div class="kpi" [ngClass]="verdictClass(s1.verdict)">
+            <span class="v">{{ s1.verdict }}</span><span class="l">Verdict</span>
+          </div>
+        </div>
+        <div class="kv-grid">
+          <div class="kv"><span class="k">By Status:</span><span>{{ s1.by_status | json }}</span></div>
+          <div class="kv"><span class="k">By Tier:</span><span>{{ s1.by_tier | json }}</span></div>
+          <div class="kv"><span class="k">By Direction:</span><span>{{ s1.by_direction | json }}</span></div>
+          <div class="kv" *ngIf="s1.data_quality_flags?.length">
+            <span class="k red">Quality Flags:</span>
+            <span class="red">{{ s1.data_quality_flags.join(', ') }}</span>
+          </div>
+          <div class="kv" *ngIf="s1.blocked_stages?.length">
+            <span class="k orange">Blocked Stages:</span>
+            <span class="orange">{{ s1.blocked_stages.join(', ') }} (insufficient sample)</span>
+          </div>
+        </div>
       </div>
-      <div *ngIf="report.sections.A_strong_signals.length === 0" class="section-empty">
-        No strong signals yet. Need more data across volatility regimes (min {{ minEvents }} events per regime).
+      <ng-template #noData>
+        <div class="empty">{{ s1.message }}</div>
+      </ng-template>
+    </section>
+
+    <!-- ── STAGE 2 — P&L & Win Rate ───────────────────────── -->
+    <section class="panel" *ngIf="report.stage2 && !report.stage2.empty">
+      <header class="panel-header st-2">STAGE 2 — P&amp;L &amp; WIN RATE</header>
+      <div class="panel-body">
+        <div class="kpis">
+          <div class="kpi"><span class="v">{{ report.stage2.n_closed }}</span><span class="l">Closed</span></div>
+          <div class="kpi green"><span class="v">{{ report.stage2.tp }}</span><span class="l">TP</span></div>
+          <div class="kpi red"><span class="v">{{ report.stage2.sl }}</span><span class="l">SL</span></div>
+          <div class="kpi"><span class="v">{{ report.stage2.invalidated }}</span><span class="l">Invalidated</span></div>
+          <div class="kpi"><span class="v">{{ report.stage2.win_rate_pct }}%</span><span class="l">Win Rate</span></div>
+          <div class="kpi" [ngClass]="report.stage2.total_pnl_usdt >= 0 ? 'green' : 'red'">
+            <span class="v">{{ report.stage2.total_pnl_usdt }}</span><span class="l">Total PnL USDT</span>
+          </div>
+          <div class="kpi"><span class="v">{{ report.stage2.profit_factor }}</span><span class="l">Profit Factor</span></div>
+          <div class="kpi" [ngClass]="verdictClass(report.stage2.verdict)">
+            <span class="v">{{ report.stage2.verdict }}</span><span class="l">Verdict</span>
+          </div>
+        </div>
+
+        <div class="sub">By Tier</div>
+        <table class="t">
+          <tr><th>Tier</th><th>n</th><th>TP</th><th>SL</th><th>Win%</th><th>Avg PnL</th><th>Avg Dur s</th></tr>
+          <tr *ngFor="let kv of objEntries(report.stage2.by_tier)">
+            <td>{{ kv[0] }}</td><td>{{ kv[1].n }}</td><td>{{ kv[1].tp }}</td><td>{{ kv[1].sl }}</td>
+            <td>{{ kv[1].win_rate_pct }}%</td><td>{{ kv[1].avg_pnl_usdt }}</td><td>{{ kv[1].avg_duration_s }}</td>
+          </tr>
+        </table>
+
+        <div class="sub">By Direction</div>
+        <table class="t">
+          <tr><th>Direction</th><th>n</th><th>TP</th><th>SL</th><th>Win%</th><th>Avg PnL</th></tr>
+          <tr *ngFor="let kv of objEntries(report.stage2.by_direction)">
+            <td>{{ kv[0] }}</td><td>{{ kv[1].n }}</td><td>{{ kv[1].tp }}</td><td>{{ kv[1].sl }}</td>
+            <td>{{ kv[1].win_rate_pct }}%</td><td>{{ kv[1].avg_pnl_usdt }}</td>
+          </tr>
+        </table>
+
+        <div class="sub">By Score Bucket</div>
+        <table class="t">
+          <tr><th>Bucket</th><th>n</th><th>TP</th><th>SL</th><th>Win%</th><th>Avg PnL</th></tr>
+          <tr *ngFor="let b of report.stage2.by_score_bucket"
+              [class.danger]="(b.win_rate_pct ?? 100) < 40"
+              [class.good]="(b.win_rate_pct ?? 0) >= 60">
+            <td>{{ b.bucket }}</td><td>{{ b.n }}</td><td>{{ b.tp }}</td><td>{{ b.sl }}</td>
+            <td>{{ b.win_rate_pct ?? '—' }}{{ b.win_rate_pct !== null ? '%' : '' }}</td>
+            <td>{{ b.avg_pnl_usdt ?? '—' }}</td>
+          </tr>
+        </table>
       </div>
-      <div *ngFor="let s of report.sections.A_strong_signals; let i = index" class="signal-card">
-        <div class="signal-header">
-          <span class="signal-idx">[{{ i + 1 }}]</span>
-          <span class="comp-name">{{ compLabel(s.component) }}</span>
-          <span class="weight-change">
-            weight: {{ s.current_weight }} pts → proposed
-            <strong [class.red]="s.action === 'REDUCE'" [class.green]="s.action === 'INCREASE'">
-              {{ s.proposed_weight }} pts
-            </strong>
+    </section>
+
+    <!-- ── STAGE 3 — Component Delta ──────────────────────── -->
+    <section class="panel" *ngIf="report.stage3 && !report.stage3.empty">
+      <header class="panel-header st-3">STAGE 3 — COMPONENT DELTA (DUAL-DIRECTION EDGE)</header>
+      <div class="panel-body">
+        <div class="sub">Per-Component Edge</div>
+        <table class="t">
+          <tr><th>Component</th><th>Max</th><th>TP avg</th><th>SL avg</th><th>Δ</th><th>Δ% of max</th><th>Verdict</th></tr>
+          <tr *ngFor="let c of report.stage3.components"
+              [class.danger]="(c.verdict || '').includes('MISLEADING')"
+              [class.good]="(c.verdict || '').includes('strong positive') || (c.verdict || '').includes('working')">
+            <td>{{ compLabel(c.component) }}</td>
+            <td>{{ c.max_pts }}</td>
+            <td>{{ c.tp_avg }}</td>
+            <td>{{ c.sl_avg }}</td>
+            <td [class.green]="c.delta > 0" [class.red]="c.delta < 0">
+              {{ c.delta > 0 ? '+' : '' }}{{ c.delta }}
+            </td>
+            <td>{{ c.delta_pct_of_max }}%</td>
+            <td class="verdict">{{ c.verdict }}</td>
+          </tr>
+        </table>
+
+        <div class="sub">Opposite-Side Asymmetry</div>
+        <table class="t">
+          <tr><th>Outcome</th><th>n</th><th>Chosen Norm</th><th>Opposite Norm</th><th>Direction Margin</th></tr>
+          <tr><td>TP wins</td>
+            <td>{{ report.stage3.opposite_side_asymmetry.tp.n }}</td>
+            <td>{{ report.stage3.opposite_side_asymmetry.tp.avg_chosen_norm }}</td>
+            <td>{{ report.stage3.opposite_side_asymmetry.tp.avg_opposite_norm }}</td>
+            <td>{{ report.stage3.opposite_side_asymmetry.tp.avg_direction_margin }}</td>
+          </tr>
+          <tr><td>SL losses</td>
+            <td>{{ report.stage3.opposite_side_asymmetry.sl.n }}</td>
+            <td>{{ report.stage3.opposite_side_asymmetry.sl.avg_chosen_norm }}</td>
+            <td>{{ report.stage3.opposite_side_asymmetry.sl.avg_opposite_norm }}</td>
+            <td>{{ report.stage3.opposite_side_asymmetry.sl.avg_direction_margin }}</td>
+          </tr>
+        </table>
+
+        <div class="sub">Direction Margin Buckets</div>
+        <table class="t">
+          <tr><th>Margin</th><th>n</th><th>TP rate</th><th>Avg PnL</th></tr>
+          <tr *ngFor="let m of report.stage3.direction_margin_buckets">
+            <td>{{ m.band }}</td><td>{{ m.n }}</td><td>{{ m.tp_rate_pct }}%</td><td>{{ m.avg_pnl_usdt }}</td>
+          </tr>
+        </table>
+        <div class="note" *ngIf="report.stage3.direction_margin_verdict"
+             [class.warn]="(report.stage3.direction_margin_verdict || '').includes('too low')">
+          → {{ report.stage3.direction_margin_verdict }}
+        </div>
+
+        <div class="sub">Spoof Penalty Validation</div>
+        <table class="t">
+          <tr><th>Group</th><th>n</th><th>TP rate</th></tr>
+          <tr><td>With penalty</td>
+            <td>{{ report.stage3.spoof_validation.with_penalty_n }}</td>
+            <td>{{ report.stage3.spoof_validation.with_penalty_tp_rate_pct ?? '—' }}%</td></tr>
+          <tr><td>Clean</td>
+            <td>{{ report.stage3.spoof_validation.without_penalty_n }}</td>
+            <td>{{ report.stage3.spoof_validation.without_penalty_tp_rate_pct ?? '—' }}%</td></tr>
+        </table>
+        <div class="note">→ {{ report.stage3.spoof_validation.verdict }}</div>
+      </div>
+    </section>
+
+    <!-- ── STAGE 4 — Score Buckets ────────────────────────── -->
+    <section class="panel" *ngIf="report.stage4 && !report.stage4.empty">
+      <header class="panel-header st-4">STAGE 4 — SCORE-BUCKET TP RATE</header>
+      <div class="panel-body">
+        <table class="t">
+          <tr><th>Bucket</th><th>n</th><th>TP%</th><th>Avg PnL</th><th>Verdict</th></tr>
+          <tr *ngFor="let b of report.stage4.buckets"
+              [class.danger]="(b.tp_rate_pct ?? 100) < 40"
+              [class.good]="(b.tp_rate_pct ?? 0) >= 60">
+            <td>{{ b.bucket }}</td>
+            <td>{{ b.n }}</td>
+            <td>{{ b.tp_rate_pct ?? '—' }}{{ b.tp_rate_pct !== null ? '%' : '' }}</td>
+            <td>{{ b.avg_pnl_usdt ?? '—' }}</td>
+            <td class="verdict">{{ b.verdict ?? '—' }}</td>
+          </tr>
+        </table>
+        <div class="note">→ {{ report.stage4.threshold_recommendation }}</div>
+      </div>
+    </section>
+
+    <!-- ── STAGE 5 — Tier Validation ──────────────────────── -->
+    <section class="panel" *ngIf="report.stage5 && !report.stage5.empty">
+      <header class="panel-header st-5">STAGE 5 — TIER VALIDATION</header>
+      <div class="panel-body">
+        <table class="t">
+          <tr><th>Tier</th><th>n</th><th>Win%</th><th>Avg PnL</th><th>Avg Dur s</th><th>Tier Limit s</th><th>TP dist %</th><th>SL dist %</th></tr>
+          <tr *ngFor="let t of report.stage5.tiers">
+            <td>{{ t.tier }}</td><td>{{ t.n }}</td><td>{{ t.win_rate_pct ?? '—' }}{{ t.win_rate_pct ? '%' : '' }}</td>
+            <td>{{ t.avg_pnl_usdt ?? '—' }}</td><td>{{ t.avg_duration_s ?? '—' }}</td>
+            <td>{{ t.expected_time_limit_s ?? '—' }}</td>
+            <td>{{ t.avg_tp_distance_pct ?? '—' }}</td><td>{{ t.avg_sl_distance_pct ?? '—' }}</td>
+          </tr>
+        </table>
+        <div class="note" [class.warn]="(report.stage5.hierarchy_verdict || '').includes('INVERTED')">
+          → {{ report.stage5.hierarchy_verdict }}
+        </div>
+      </div>
+    </section>
+
+    <!-- ── STAGE 6 — Regime & Bias Modifier ──────────────── -->
+    <section class="panel" *ngIf="report.stage6 && !report.stage6.empty">
+      <header class="panel-header st-6">STAGE 6 — REGIME &amp; BIAS MODIFIER</header>
+      <div class="panel-body">
+        <div class="sub">Win-Rate Heatmap (HTF × Volatility)</div>
+        <div class="heat-row" *ngFor="let dir of ['LONG','SHORT']">
+          <div class="heat-dir">{{ dir }}</div>
+          <div class="heat-cells" *ngIf="report.stage6.heatmap[dir] as cells">
+            <div *ngFor="let kv of objEntries(cells)" class="heat-cell"
+                 [class.preliminary]="kv[1].preliminary"
+                 [style.background]="winRateColor(kv[1].tp_rate_pct)">
+              <span class="cell-key">{{ kv[0] }}</span>
+              <span class="cell-rate">{{ kv[1].tp_rate_pct }}%</span>
+              <span class="cell-n">n={{ kv[1].n }}</span>
+            </div>
+          </div>
+          <div class="empty inline" *ngIf="!report.stage6.heatmap[dir] || objEntries(report.stage6.heatmap[dir]).length === 0">
+            no {{ dir }} cells
+          </div>
+        </div>
+
+        <div class="sub">Bias Modifier Empirical Validation</div>
+        <table class="t">
+          <tr><th>Condition</th><th>Hardcoded</th><th>Empirical</th><th>n match / other</th><th>Verdict</th></tr>
+          <tr *ngFor="let b of report.stage6.bias_validation">
+            <td>{{ b.label }}</td><td>{{ b.hardcoded ?? '—' }}</td><td>{{ b.empirical ?? '—' }}</td>
+            <td>{{ b.n_matched ?? '—' }} / {{ b.n_other ?? '—' }}</td>
+            <td class="verdict">{{ b.verdict }}</td>
+          </tr>
+        </table>
+
+        <div class="sub">Sessions</div>
+        <div class="chips">
+          <span *ngFor="let kv of objEntries(report.stage6.sessions)" class="chip">
+            {{ kv[0] }}: {{ kv[1].tp_rate_pct }}% (n={{ kv[1].n }})
           </span>
-          <span class="confidence-badge" [class]="'conf-' + s.confidence.toLowerCase()">
-            {{ s.confidence }}
+          <span *ngIf="!objEntries(report.stage6.sessions).length" class="empty inline">no session data</span>
+        </div>
+
+        <div class="sub">Kill Zone</div>
+        <table class="t" *ngIf="report.stage6.kill_zone">
+          <tr><th>State</th><th>n</th><th>TP%</th></tr>
+          <tr><td>In KZ</td><td>{{ report.stage6.kill_zone.in_kz_n }}</td><td>{{ report.stage6.kill_zone.in_kz_tp_pct ?? '—' }}%</td></tr>
+          <tr><td>Out</td><td>{{ report.stage6.kill_zone.out_kz_n }}</td><td>{{ report.stage6.kill_zone.out_kz_tp_pct ?? '—' }}%</td></tr>
+        </table>
+
+        <div class="sub" *ngIf="objEntries(report.stage6.ls_extreme || {}).length">L/S Extreme</div>
+        <div class="chips">
+          <span *ngFor="let kv of objEntries(report.stage6.ls_extreme || {})" class="chip">
+            {{ kv[0] }}: {{ kv[1].tp_rate_pct }}% (n={{ kv[1].n }})
           </span>
         </div>
-        <div class="signal-body">
-          <div class="signal-reason">
-            Reason: avg {{ s.sl_avg }} pts on SL trades vs {{ s.tp_avg }} pts on TP trades
-          </div>
-          <div class="signal-delta" [class.red]="s.delta < 0" [class.green]="s.delta > 0">
-            Delta: {{ s.delta > 0 ? '+' : '' }}{{ s.delta }}
-            <span *ngIf="s.delta < 0">(component scores HIGH on losing trades)</span>
-            <span *ngIf="s.delta > 0">(component scores HIGH on winning trades)</span>
-          </div>
-          <div class="regime-row">
-            <span *ngFor="let r of ['LOW', 'MEDIUM', 'HIGH']" class="regime-chip">
-              {{ r }} vol: delta={{ s.regimes[r]?.delta ?? '—' }} (n={{ s.regimes[r]?.n ?? 0 }})
-            </span>
-          </div>
-        </div>
-      </div>
-    </div>
 
-    <!-- ── SECTION B: WEAK SIGNALS ────────────────────────── -->
-    <div class="panel section-b">
-      <div class="panel-header section-header-b">
-        <span>SECTION B — WEAK SIGNALS (MONITOR, DO NOT ACT YET)</span>
-      </div>
-      <div *ngIf="report.sections.B_weak_signals.length === 0" class="section-empty">
-        No weak signals detected.
-      </div>
-      <div *ngFor="let s of report.sections.B_weak_signals; let i = index" class="signal-card weak">
-        <div class="signal-header">
-          <span class="signal-idx">[{{ i + 1 }}]</span>
-          <span class="comp-name">{{ compLabel(s.component) }}</span>
-          <span class="weight-current">weight: {{ s.current_weight }} pts — no change proposed</span>
-          <span class="confidence-badge conf-low">LOW</span>
+        <div class="sub">BTC HTF Cross-Check (vs Binance reference)</div>
+        <div class="note" *ngIf="report.stage6.htf_crosscheck?.available; else htfNa"
+             [class.warn]="(report.stage6.htf_crosscheck.verdict || '').includes('BUG')">
+          n={{ report.stage6.htf_crosscheck.n_compared }},
+          agreement {{ report.stage6.htf_crosscheck.agreement_rate_pct }}% — {{ report.stage6.htf_crosscheck.verdict }}
         </div>
-        <div class="signal-body">
-          <div class="signal-delta">
-            Delta: {{ s.delta > 0 ? '+' : '' }}{{ s.delta }} overall
-          </div>
-          <div class="regime-row">
-            <span *ngFor="let r of ['LOW', 'MEDIUM', 'HIGH']" class="regime-chip">
-              {{ r }}: delta={{ s.regimes[r]?.delta ?? '—' }} (n={{ s.regimes[r]?.n ?? 0 }})
-            </span>
-          </div>
-          <div class="weak-note" *ngIf="s.reason === 'regime_inconsistency'">
-            Note: Delta reverses across regimes — regime-conditional weighting may be needed.
-          </div>
-          <div class="weak-note" *ngIf="s.reason === 'insufficient_sample_size'">
-            Note: Insufficient events per regime. Continue collecting data.
+        <ng-template #htfNa><div class="note muted">cross-check unavailable</div></ng-template>
+      </div>
+    </section>
+
+    <!-- ── STAGE 7 — Time of Day ────────────────────────── -->
+    <section class="panel" *ngIf="report.stage7 && !report.stage7.empty">
+      <header class="panel-header st-7">STAGE 7 — TIME OF DAY</header>
+      <div class="panel-body">
+        <div class="sub">By UTC Hour</div>
+        <div class="hour-bars">
+          <div *ngFor="let h of report.stage7.by_hour_utc" class="hour-bar"
+               [class.empty-hour]="!h.n"
+               [style.background]="h.n ? winRateColor(h.tp_rate_pct) : 'transparent'">
+            <span class="hour-label">{{ h.hour_utc }}h</span>
+            <span class="hour-rate">{{ h.tp_rate_pct ?? '·' }}{{ h.tp_rate_pct ? '%' : '' }}</span>
+            <span class="hour-n">n={{ h.n }}</span>
           </div>
         </div>
-      </div>
-    </div>
 
-    <!-- ── SECTION S: SUPPRESSION ANALYSIS ─────────────────── -->
-    <div class="panel section-s" *ngIf="report.sections.S_suppression_analysis?.total_missed > 0">
-      <div class="panel-header section-header-s">
-        <span>SUPPRESSION ANALYSIS — WHICH GUARD COSTS THE MOST TRADES?</span>
-      </div>
-      <div class="suppression-summary">
-        Total missed opportunities: {{ report.sections.S_suppression_analysis.total_missed }}
-        | Missed that would have hit TP: {{ report.sections.S_suppression_analysis.total_missed_tp }}
-      </div>
-      <div class="threshold-table">
-        <div class="thresh-row header">
-          <span>Guard</span><span>Total</span><span>Would TP</span><span>Would SL</span><span>TP Rate</span><span>% of Missed TPs</span><span>Action</span>
+        <div class="sub" *ngIf="report.stage7.suggested_blackout_hours_utc?.length">Suggested Blackout Hours (UTC)</div>
+        <div class="chips" *ngIf="report.stage7.suggested_blackout_hours_utc?.length">
+          <span class="chip warn" *ngFor="let h of report.stage7.suggested_blackout_hours_utc">{{ h }}h</span>
         </div>
-        <div *ngFor="let r of report.sections.S_suppression_analysis.by_reason" class="thresh-row"
-             [class.danger-row]="r.pct_of_all_missed_tp >= 30 && r.tp > r.sl"
-             [class.good-row]="r.sl > r.tp">
-          <span class="reason-label">{{ r.reason }}</span>
-          <span>{{ r.total }}</span>
-          <span class="green">{{ r.tp }}</span>
-          <span class="red">{{ r.sl }}</span>
-          <span [class.green]="r.tp_rate >= 50" [class.red]="r.tp_rate < 40">{{ r.tp_rate }}%</span>
-          <span [class.orange]="r.pct_of_all_missed_tp >= 30">{{ r.pct_of_all_missed_tp }}%</span>
-          <span class="action-text">{{ r.action }}</span>
-        </div>
-      </div>
-      <div class="thresh-note">
-        A guard that blocks more TP than SL is costing profitable trades. The dominant suppression
-        reason for MISSED_WOULD_TP events is the highest-priority investigation target (Section 16.5a).
-      </div>
-    </div>
 
-    <!-- ── SECTION C: THRESHOLD ANALYSIS ─────────────────── -->
-    <div class="panel section-c">
-      <div class="panel-header section-header-c">
-        <span>SECTION C — THRESHOLD ANALYSIS</span>
-      </div>
-      <div class="threshold-table">
-        <div class="thresh-row header">
-          <span>Score Bucket</span><span>TP Rate</span><span>n</span><span>Action</span>
-        </div>
-        <div *ngFor="let t of report.sections.C_threshold_analysis" class="thresh-row"
-             [class.danger-row]="t.tp_rate !== null && t.tp_rate < 40"
-             [class.good-row]="t.tp_rate !== null && t.tp_rate >= 60">
-          <span>{{ t.bucket }}</span>
-          <span [class.red]="t.tp_rate !== null && t.tp_rate < 40"
-                [class.green]="t.tp_rate !== null && t.tp_rate >= 60">
-            {{ t.tp_rate !== null ? t.tp_rate + '%' : '—' }}
-          </span>
-          <span>{{ t.n }}</span>
-          <span class="action-text">{{ t.action }}</span>
-        </div>
-      </div>
-      <div class="thresh-note">
-        With a 2:1 RR ratio, breakeven TP rate = 33.3%. Trades in the lowest bucket
-        may be technically profitable but thin enough that fee/spread variance erases the edge.
-      </div>
-    </div>
-
-    <!-- ── SECTION D: RESIDUAL ANALYSIS ──────────────────── -->
-    <div class="panel section-d">
-      <div class="panel-header section-header-d">
-        <span>SECTION D — UNEXPLAINED RESIDUAL (CANDIDATE NEW COMPONENTS)</span>
-      </div>
-
-      <div class="residual-stats">
-        <span>Confident SL events (score ≥ 70 but hit SL): {{ report.sections.D_residual_analysis.confident_sl_events }}</span>
-        <span *ngIf="report.sections.D_residual_analysis.explained_variance_pct !== null" class="explained-var">
-          | Model explains ~{{ report.sections.D_residual_analysis.explained_variance_pct }}% of outcome variance
-        </span>
-      </div>
-
-      <!-- Suppression-based missed TP insights -->
-      <div class="suppression-insight" *ngIf="report.sections.D_residual_analysis.suppression_insights?.total_missed_tp > 0">
-        <div class="insight-title">MISSED TP DOMINANT CAUSE</div>
-        <div class="insight-dominant">
-          {{ report.sections.D_residual_analysis.suppression_insights.dominant_pct }}% of missed TPs
-          caused by <strong>{{ report.sections.D_residual_analysis.suppression_insights.dominant_reason }}</strong>
-        </div>
-      </div>
-
-      <!-- Misleading components -->
-      <div class="misleading-section" *ngIf="report.sections.D_residual_analysis.misleading_components?.length > 0">
-        <div class="insight-title">COMPONENTS SCORING HIGH ON CONFIDENT LOSERS</div>
-        <div *ngFor="let mc of report.sections.D_residual_analysis.misleading_components" class="misleading-row">
-          <span class="comp-name">{{ compLabel(mc[0]) }}</span>
-          <span class="red">avg {{ mc[1] }} pts on confident SL</span>
-          <span class="text-muted">/ max {{ mc[2] }} pts</span>
-        </div>
-      </div>
-
-      <!-- SL Autopsy Insights -->
-      <div class="autopsy-insights" *ngIf="report.sections.D_residual_analysis.autopsy_insights?.total_autopsies > 0">
-        <div class="insight-title">SL AUTOPSY — ENTRY TIMING ANALYSIS</div>
-        <div class="insight-grid">
-          <div class="insight-card">
-            <div class="insight-val red">{{ report.sections.D_residual_analysis.autopsy_insights.too_late_pct }}%</div>
-            <div class="insight-lbl">Signal Too Late</div>
-            <div class="insight-desc">Variant B (1 candle earlier) would have hit TP</div>
-          </div>
-          <div class="insight-card">
-            <div class="insight-val orange">{{ report.sections.D_residual_analysis.autopsy_insights.too_early_pct }}%</div>
-            <div class="insight-lbl">Signal Too Early</div>
-            <div class="insight-desc">Variant C (1 candle later) would have hit TP</div>
-          </div>
-          <div class="insight-card">
-            <div class="insight-val" style="color: var(--text-muted)">{{ report.sections.D_residual_analysis.autopsy_insights.setup_wrong_pct }}%</div>
-            <div class="insight-lbl">Setup Wrong</div>
-            <div class="insight-desc">All 3 variants hit SL — genuine loser</div>
-          </div>
-        </div>
-      </div>
-
-      <!-- Candidate Components -->
-      <div class="candidates">
-        <div class="candidates-title">CANDIDATE NEW COMPONENTS</div>
-        <div *ngFor="let c of report.sections.D_residual_analysis.candidate_components" class="candidate-card">
-          <div class="cand-name">{{ c.name }}</div>
-          <div class="cand-desc">{{ c.description }}</div>
-          <div class="cand-evidence">Evidence: {{ c.evidence }}</div>
-          <span class="cand-status">{{ c.status }}</span>
-          <span class="cand-source" *ngIf="c.source === 'data_driven'">DATA-DRIVEN</span>
-          <span class="cand-source structural" *ngIf="c.source === 'structural'">STRUCTURAL</span>
-        </div>
-      </div>
-
-      <!-- Time-of-Day & Vol Regime Clustering -->
-      <div class="clustering-grid" *ngIf="report.sections.D_residual_analysis.confident_sl_events > 0">
-        <div class="cluster-card">
-          <div class="cluster-title">Confident SL by Time of Day</div>
-          <div *ngFor="let kv of objectEntries(report.sections.D_residual_analysis.time_of_day_clustering)" class="cluster-row">
-            <span>{{ kv[0] }}</span><span>{{ kv[1] }}</span>
-          </div>
-        </div>
-        <div class="cluster-card">
-          <div class="cluster-title">Confident SL by Vol Regime</div>
-          <div *ngFor="let kv of objectEntries(report.sections.D_residual_analysis.vol_regime_clustering)" class="cluster-row">
-            <span>{{ kv[0] }}</span><span>{{ kv[1] }}</span>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <!-- ── SECTION E: NEAR-MISS ANALYSIS ────────────────── -->
-    <div class="panel section-e" *ngIf="report.sections.E_near_miss_analysis?.total > 0">
-      <div class="panel-header section-header-e">
-        <span>SECTION E — NEAR-MISS ANALYSIS (Score 45–59, Layer 1 passed)</span>
-      </div>
-      <div class="suppression-summary">
-        Total near-misses: {{ report.sections.E_near_miss_analysis.total }}
-        | Would TP: <span class="green">{{ report.sections.E_near_miss_analysis.tp_count }}</span>
-          ({{ report.sections.E_near_miss_analysis.tp_rate }}%)
-        | Would SL: <span class="red">{{ report.sections.E_near_miss_analysis.sl_count }}</span>
-        | Expire: {{ report.sections.E_near_miss_analysis.expire_count }}
-      </div>
-
-      <!-- Zero-score components on profitable near-misses -->
-      <div class="near-miss-zeros" *ngIf="report.sections.E_near_miss_analysis.zero_components.length > 0">
-        <div class="insight-title">COMPONENTS THAT SCORED 0 ON NEAR-MISS WOULD-TP EVENTS</div>
-        <div class="threshold-table">
-          <div class="thresh-row header nm-grid">
-            <span>Component</span><span>Scored 0 on</span><span>% of NM TPs</span><span>Max Pts</span><span>Avg When Active</span>
-          </div>
-          <div *ngFor="let z of report.sections.E_near_miss_analysis.zero_components" class="thresh-row nm-grid"
-               [class.danger-row]="z.pct_of_near_miss_tp >= 50">
-            <span class="comp-name">{{ compLabel(z.component) }}</span>
-            <span>{{ z.zero_count }} of {{ report.sections.E_near_miss_analysis.tp_count }}</span>
-            <span [class.red]="z.pct_of_near_miss_tp >= 50">{{ z.pct_of_near_miss_tp }}%</span>
-            <span>{{ z.max_possible_pts }} pts</span>
-            <span class="green">{{ z.avg_on_tp_when_nonzero }} pts</span>
-          </div>
-        </div>
-      </div>
-
-      <!-- Gap analysis -->
-      <div class="gap-analysis" *ngIf="report.sections.E_near_miss_analysis.gap_analysis.length > 0">
-        <div class="insight-title">GAP ANALYSIS — TOP NEAR-MISS WOULD-TP EVENTS</div>
-        <div *ngFor="let g of report.sections.E_near_miss_analysis.gap_analysis.slice(0, 8)" class="gap-row">
-          <span class="gap-score">Score {{ g.score }}</span>
-          <span class="gap-delta red">gap: {{ g.gap_to_threshold }} pts</span>
-          <span class="gap-hypo green">hypothetical: {{ g.hypothetical_score }}</span>
-          <span class="gap-zeros">zeroed: {{ g.zero_components.join(', ') }}</span>
-          <span class="gap-mfe" *ngIf="g.mfe_pct">MFE: {{ g.mfe_pct }}%</span>
-          <span class="gap-speed" *ngIf="g.resolution_time_s">{{ g.resolution_time_s }}s to TP</span>
-        </div>
-      </div>
-    </div>
-
-    <!-- ── SECTION F: DIAGNOSTICS ────────────────────────── -->
-    <div class="panel section-f" *ngIf="report.sections.F_diagnostics">
-      <div class="panel-header section-header-f">
-        <span>DIAGNOSTICS — TP SPEED / PARTIAL MOVES / CLUSTERS / STREAKS</span>
-      </div>
-
-      <!-- TP Speed -->
-      <div class="diag-section" *ngIf="report.sections.F_diagnostics.tp_speed?.total_tp > 0">
-        <div class="insight-title">TP SPEED ANALYSIS</div>
-        <div class="diag-grid">
-          <div class="insight-card">
-            <div class="insight-val green">{{ report.sections.F_diagnostics.tp_speed.fast_pct }}%</div>
-            <div class="insight-lbl">Fast TP (&lt;30s)</div>
-          </div>
-          <div class="insight-card">
-            <div class="insight-val orange">{{ report.sections.F_diagnostics.tp_speed.slow_pct }}%</div>
-            <div class="insight-lbl">Slow TP (&gt;120s)</div>
-          </div>
-          <div class="insight-card">
-            <div class="insight-val">{{ report.sections.F_diagnostics.tp_speed.avg_speed_s }}s</div>
-            <div class="insight-lbl">Avg Resolution</div>
-          </div>
-        </div>
-        <div class="regime-row" *ngIf="report.sections.F_diagnostics.tp_speed.by_regime">
-          <span *ngFor="let kv of objectEntries(report.sections.F_diagnostics.tp_speed.by_regime)" class="regime-chip">
-            {{ kv[0] }}: avg {{ kv[1].avg_speed_s }}s (n={{ kv[1].n }})
+        <div class="sub">By Day of Week</div>
+        <div class="chips">
+          <span *ngFor="let kv of objEntries(report.stage7.by_day_of_week || {})" class="chip">
+            {{ kv[0] }}: {{ kv[1].tp_rate_pct }}% (n={{ kv[1].n }})
           </span>
         </div>
       </div>
+    </section>
 
-      <!-- Partial Moves -->
-      <div class="diag-section" *ngIf="report.sections.F_diagnostics.partial_moves?.total_expires > 0">
-        <div class="insight-title">PARTIAL MOVES ON EXPIRY</div>
-        <div class="diag-grid">
-          <div class="insight-card">
-            <div class="insight-val orange">{{ report.sections.F_diagnostics.partial_moves.high_mfe_pct }}%</div>
-            <div class="insight-lbl">Almost Won</div>
-            <div class="insight-desc">Moved &gt;60% toward TP then retraced</div>
+    <!-- ── STAGE 8 — Suppression ───────────────────────── -->
+    <section class="panel" *ngIf="report.stage8 && !report.stage8.empty">
+      <header class="panel-header st-8">STAGE 8 — SUPPRESSION COST</header>
+      <div class="panel-body">
+        <div class="warn-banner" *ngIf="report.stage8.klines_unavailable">
+          BTC reference klines unavailable — counterfactual outcomes skipped.
+        </div>
+        <table class="t">
+          <tr><th>Reason</th><th>Total</th><th>Sampled</th><th>Would TP</th><th>Would SL</th><th>Would Expire</th><th>TP%</th><th>Net PnL %</th><th>Verdict</th></tr>
+          <tr *ngFor="let r of report.stage8.by_reason"
+              [class.danger]="(r.verdict || '').includes('COSTING')"
+              [class.good]="(r.verdict || '').includes('saving')">
+            <td>{{ r.reason }}</td>
+            <td>{{ r.total }}</td>
+            <td>{{ r.sampled ?? '—' }}</td>
+            <td class="green">{{ r.would_tp ?? '—' }}</td>
+            <td class="red">{{ r.would_sl ?? '—' }}</td>
+            <td>{{ r.would_expire ?? '—' }}</td>
+            <td>{{ r.tp_rate_pct ?? '—' }}{{ r.tp_rate_pct !== null && r.tp_rate_pct !== undefined ? '%' : '' }}</td>
+            <td [class.green]="r.estimated_net_pnl_pct < 0" [class.red]="r.estimated_net_pnl_pct > 0">
+              {{ r.estimated_net_pnl_pct ?? '—' }}{{ r.estimated_net_pnl_pct !== null && r.estimated_net_pnl_pct !== undefined ? '%' : '' }}
+            </td>
+            <td class="verdict">{{ r.verdict }}</td>
+          </tr>
+        </table>
+        <div class="note muted">
+          Net PnL %: positive = gate is COSTING money by blocking profitable setups; negative = gate is SAVING money by blocking losers.
+          Outcomes inferred via 1m kline walk-forward over each tier's time-limit window.
+        </div>
+      </div>
+    </section>
+
+    <!-- ── STAGE 8.5 — Inversion Validation ─────────────── -->
+    <section class="panel" *ngIf="report.stage8_5">
+      <header class="panel-header st-85">STAGE 8.5 — MID-TRADE INVERSION VALIDATION</header>
+      <div class="panel-body">
+        <div *ngIf="report.stage8_5.empty" class="empty">{{ report.stage8_5.reason || 'no inversion data' }}</div>
+        <table class="t" *ngIf="!report.stage8_5.empty">
+          <tr><th>Exit Reason</th><th>n</th><th>Avg Inv Exit</th><th>Avg Hold (cf)</th><th>Saved/Trade</th><th>Verdict</th></tr>
+          <tr *ngFor="let kv of objEntries(report.stage8_5.by_reason || {})"
+              [class.good]="(kv[1].verdict || '').includes('saved')"
+              [class.danger]="(kv[1].verdict || '').includes('cost')">
+            <td>{{ kv[0] }}</td>
+            <td>{{ kv[1].n }}</td>
+            <td>{{ kv[1].avg_inversion_exit_usdt }}</td>
+            <td>{{ kv[1].avg_counterfactual_hold_usdt }}</td>
+            <td>{{ kv[1].saved_per_trade_usdt }}</td>
+            <td class="verdict">{{ kv[1].verdict }}</td>
+          </tr>
+        </table>
+      </div>
+    </section>
+
+    <!-- ── STAGE 9 — Synthesis ──────────────────────────── -->
+    <section class="panel" *ngIf="report.stage9">
+      <header class="panel-header st-9">STAGE 9 — SYNTHESIS &amp; ACTION ITEMS</header>
+      <div class="panel-body">
+        <div class="sub green">Section A — Strong Signals (Action Recommended)</div>
+        <div *ngIf="!report.stage9.section_a_strong_signals?.length" class="empty inline">no strong signals</div>
+        <div *ngFor="let s of report.stage9.section_a_strong_signals" class="action-card strong">
+          <div class="action-head">
+            <span class="action-type">{{ s.type }}</span>
+            <span class="action-key">{{ s.component || s.key }}</span>
+            <span class="confidence" [ngClass]="'conf-' + (s.confidence || 'med').toLowerCase()">{{ s.confidence }}</span>
           </div>
-          <div class="insight-card">
-            <div class="insight-val" style="color: var(--text-muted)">{{ report.sections.F_diagnostics.partial_moves.low_mfe_pct }}%</div>
-            <div class="insight-lbl">Went Sideways</div>
-            <div class="insight-desc">Barely moved — correctly marginal</div>
-          </div>
+          <div class="action-evidence">{{ s.evidence }}</div>
+          <div class="action-rec">→ {{ s.recommendation }}</div>
         </div>
-      </div>
 
-      <!-- Signal Clusters -->
-      <div class="diag-section" *ngIf="report.sections.F_diagnostics.signal_clusters?.length > 0">
-        <div class="insight-title">SIGNAL CLUSTERING (3+ SL within 2 min)</div>
-        <div *ngFor="let c of report.sections.F_diagnostics.signal_clusters" class="cluster-alert">
-          <span class="red">{{ c.size }} consecutive SL</span> in {{ c.vol_regime }} vol
-          <span *ngIf="c.same_direction" class="red"> — same direction (regime shift blind spot)</span>
-          <span *ngIf="!c.same_direction" class="orange"> — mixed direction (choppy market)</span>
+        <div class="sub orange">Section B — Weak Signals (Monitor)</div>
+        <div *ngIf="!report.stage9.section_b_weak_signals?.length" class="empty inline">no weak signals</div>
+        <div *ngFor="let s of report.stage9.section_b_weak_signals" class="action-card weak">
+          <span class="action-key">{{ s.component || s.type }}</span>
+          <span class="action-evidence">{{ s.evidence }}</span>
         </div>
-      </div>
 
-      <!-- Loss Streaks -->
-      <div class="diag-section" *ngIf="report.sections.F_diagnostics.loss_streaks?.length > 0">
-        <div class="insight-title">CONSECUTIVE LOSS STREAKS (5+ SL same regime)</div>
-        <div *ngFor="let s of report.sections.F_diagnostics.loss_streaks" class="cluster-alert">
-          <span class="red">{{ s.length }} consecutive SL</span>
-          in {{ s.vol_regime }} vol / {{ s.time_session }} session
-          <span class="text-muted"> — top components: {{ s.top_scoring_components[0]?.component }}</span>
-        </div>
-      </div>
-    </div>
+        <div class="sub blue">Section C — Architectural Findings</div>
+        <ul *ngIf="report.stage9.section_c_architectural_findings?.length">
+          <li *ngFor="let f of report.stage9.section_c_architectural_findings">{{ f }}</li>
+        </ul>
+        <div *ngIf="!report.stage9.section_c_architectural_findings?.length" class="empty inline">no findings</div>
 
-    <!-- ── BACKTEST SESSIONS ─────────────────────────────── -->
-    <div class="panel">
-      <div class="panel-header" style="cursor:pointer" (click)="showSessions = !showSessions">
-        <span>BACKTEST SESSIONS {{ showSessions ? '▲' : '▼' }}</span>
+        <div class="sub red">Section E — Critical Issues</div>
+        <ul *ngIf="report.stage9.section_e_critical_issues?.length">
+          <li class="red" *ngFor="let i of report.stage9.section_e_critical_issues">{{ i }}</li>
+        </ul>
+        <div *ngIf="!report.stage9.section_e_critical_issues?.length" class="empty inline">none flagged</div>
       </div>
-      <div *ngIf="showSessions" class="sessions-table">
-        <div *ngIf="sessions.length === 0" class="section-empty">
-          No backtest sessions yet. The engine runs every hour.
-        </div>
-        <div class="sess-row header" *ngIf="sessions.length > 0">
-          <span>Session</span><span>Events</span><span>Missed</span><span>Autopsy</span><span>TP</span><span>SL</span>
-        </div>
-        <div *ngFor="let s of sessions" class="sess-row">
-          <span>{{ s.session_id }}</span>
-          <span>{{ s.total_events }}</span>
-          <span>{{ s.missed_opp_count }}</span>
-          <span>{{ s.sl_autopsy_count }}</span>
-          <span class="green">{{ s.tp_outcomes }}</span>
-          <span class="red">{{ s.sl_outcomes }}</span>
-        </div>
-      </div>
-    </div>
-
+    </section>
   </ng-container>
 
+  <!-- ── STATIC REFERENCES ────────────────────────────── -->
+  <section class="panel">
+    <header class="panel-header st-static" style="cursor:pointer" (click)="showStatic = !showStatic">
+      STATIC REFERENCES — config.py &amp; engagement plan {{ showStatic ? '▲' : '▼' }}
+    </header>
+    <div class="panel-body" *ngIf="showStatic">
+      <div class="tabs">
+        <button [class.active]="staticTab === 'config'" (click)="staticTab = 'config'">backend/config.py</button>
+        <button [class.active]="staticTab === 'snapshot'" (click)="staticTab = 'snapshot'">parsed snapshot</button>
+        <button [class.active]="staticTab === 'plan'" (click)="staticTab = 'plan'">engagement plan</button>
+      </div>
+      <pre class="src" *ngIf="staticTab === 'config' && staticConfig">{{ staticConfig.raw }}</pre>
+      <pre class="src" *ngIf="staticTab === 'snapshot' && staticConfig">{{ staticConfig.snapshot | json }}</pre>
+      <pre class="src" *ngIf="staticTab === 'plan' && staticPlan">{{ staticPlan.content }}</pre>
+    </div>
+  </section>
 </div>
   `,
   styles: [`
-    :host { display: block; padding: 12px; font-family: 'JetBrains Mono', monospace; }
-
-    .bt-root { display: flex; flex-direction: column; gap: 10px; max-width: 1200px; margin: 0 auto; }
+    :host { display: block; padding: 12px; font-family: 'JetBrains Mono', monospace; color: var(--text-primary); }
+    .bt-root { display: flex; flex-direction: column; gap: 10px; max-width: 1300px; margin: 0 auto; }
 
     .bt-header {
-      display: flex; align-items: center; gap: 10px;
-      padding: 8px 12px; background: var(--bg-panel);
+      display: flex; flex-direction: column; gap: 8px;
+      padding: 10px 12px; background: var(--bg-panel);
       border: 1px solid #1e293b; border-radius: 4px;
     }
-    .bt-title { font-size: 0.7rem; font-weight: 700; letter-spacing: 2px; color: var(--text-secondary); flex: 1; }
-    .refresh-btn {
-      padding: 6px 14px; background: var(--accent); border: none; color: white;
-      font-family: inherit; font-size: 0.65rem; font-weight: 700; letter-spacing: 1px;
-      cursor: pointer; border-radius: 3px;
-    }
-    .refresh-btn:disabled { opacity: 0.5; cursor: default; }
-
-    .empty-state { padding: 24px; text-align: center; color: var(--text-muted); font-size: 0.72rem; }
-
-    /* Summary bar */
-    .summary-bar { display: flex; gap: 8px; flex-wrap: wrap; }
-    .stat-card {
-      flex: 1; min-width: 100px; padding: 10px 14px;
-      background: var(--bg-card); border: 1px solid #1e293b; border-radius: 4px;
+    .bt-title { font-size: 0.7rem; font-weight: 700; letter-spacing: 2px; color: var(--text-secondary); }
+    .filter-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    .filter-row label {
       display: flex; flex-direction: column; gap: 2px;
+      font-size: 0.55rem; color: var(--text-muted); letter-spacing: 1px;
     }
-    .stat-val { font-size: 1.1rem; font-weight: 700; color: var(--text-bright); }
-    .stat-lbl { font-size: 0.58rem; color: var(--text-muted); letter-spacing: 1px; }
-    .stat-card.green { border-color: #166534; }
-    .stat-card.green .stat-val { color: var(--success); }
-    .stat-card.red { border-color: #7f1d1d; }
-    .stat-card.red .stat-val { color: var(--danger); }
-    .stat-card.orange { border-color: #78350f; }
-    .stat-card.orange .stat-val { color: var(--warning); }
-    .stat-card.blue { border-color: #1e3a5f; }
-    .stat-card.blue .stat-val { color: var(--accent); }
+    .filter-row input, .filter-row select {
+      background: var(--bg-card); border: 1px solid #1e293b; color: var(--text-primary);
+      padding: 4px 8px; font-family: inherit; font-size: 0.65rem; border-radius: 3px;
+    }
+    .run-btn {
+      padding: 8px 16px; background: var(--accent); border: none; color: white;
+      font-family: inherit; font-size: 0.65rem; font-weight: 700; letter-spacing: 1px;
+      cursor: pointer; border-radius: 3px; align-self: flex-end;
+    }
+    .run-btn:disabled { opacity: 0.5; cursor: default; }
+    .dl-btn {
+      padding: 8px 16px; background: var(--bg-card); border: 1px solid var(--accent);
+      color: var(--accent); font-family: inherit; font-size: 0.65rem; font-weight: 700;
+      letter-spacing: 1px; cursor: pointer; border-radius: 3px; align-self: flex-end;
+    }
+    .dl-btn:disabled { opacity: 0.5; cursor: default; }
+    .check {
+      flex-direction: row !important; align-items: center; gap: 4px !important;
+      align-self: flex-end; padding-bottom: 6px; font-size: 0.55rem;
+      color: var(--text-secondary); cursor: pointer;
+    }
+    .check input { margin: 0; }
 
-    /* Panels */
-    .panel {
-      background: var(--bg-panel); border: 1px solid #1e293b; border-radius: 4px;
-      overflow: hidden;
+    .meta-bar {
+      display: flex; gap: 16px; padding: 6px 12px;
+      background: var(--bg-card); border: 1px solid #1e293b; border-radius: 4px;
+      font-size: 0.6rem; color: var(--text-secondary); flex-wrap: wrap;
     }
+    .error-banner {
+      padding: 10px; background: rgba(239, 68, 68, 0.15); color: #ef4444;
+      border: 1px solid #7f1d1d; border-radius: 4px; font-size: 0.65rem;
+    }
+    .warn-banner {
+      padding: 8px 10px; background: rgba(245, 158, 11, 0.1); color: #f59e0b;
+      border-left: 3px solid #f59e0b; border-radius: 0 4px 4px 0; font-size: 0.62rem;
+      margin-bottom: 8px;
+    }
+
+    .panel { background: var(--bg-panel); border: 1px solid #1e293b; border-radius: 4px; overflow: hidden; }
     .panel-header {
-      display: flex; justify-content: space-between; align-items: center;
       padding: 8px 12px; background: var(--bg-secondary);
       font-size: 0.62rem; font-weight: 700; letter-spacing: 1.5px; color: var(--text-secondary);
     }
-    .section-empty { padding: 16px; color: var(--text-muted); font-size: 0.65rem; font-style: italic; }
+    .st-1 { border-left: 3px solid #94a3b8; }
+    .st-2 { border-left: 3px solid #22c55e; }
+    .st-3 { border-left: 3px solid #3b82f6; }
+    .st-4 { border-left: 3px solid #06b6d4; }
+    .st-5 { border-left: 3px solid #a855f7; }
+    .st-6 { border-left: 3px solid #f59e0b; }
+    .st-7 { border-left: 3px solid #ec4899; }
+    .st-8 { border-left: 3px solid #ef4444; }
+    .st-85 { border-left: 3px solid #fb923c; }
+    .st-9 { border-left: 3px solid #facc15; }
+    .st-static { border-left: 3px solid #64748b; }
+    .panel-body { padding: 10px 12px; }
+    .empty { padding: 12px; color: var(--text-muted); font-size: 0.65rem; font-style: italic; }
+    .empty.inline { padding: 4px 0; }
 
-    /* Section colors */
-    .section-header-a { border-left: 3px solid #22c55e; }
-    .section-header-b { border-left: 3px solid #f59e0b; }
-    .section-header-s { border-left: 3px solid #ef4444; }
-    .section-header-c { border-left: 3px solid #3b82f6; }
-    .section-header-d { border-left: 3px solid #a855f7; }
-    .section-header-e { border-left: 3px solid #7c3aed; }
-    .section-header-f { border-left: 3px solid #06b6d4; }
+    .kpis { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+    .kpi {
+      flex: 1; min-width: 100px; padding: 8px 10px;
+      background: var(--bg-card); border: 1px solid #1e293b; border-radius: 4px;
+      display: flex; flex-direction: column; gap: 2px;
+    }
+    .kpi .v { font-size: 0.95rem; font-weight: 700; color: var(--text-bright); }
+    .kpi .l { font-size: 0.55rem; color: var(--text-muted); letter-spacing: 1px; }
+    .kpi.green { border-color: #166534; } .kpi.green .v { color: var(--success); }
+    .kpi.red { border-color: #7f1d1d; } .kpi.red .v { color: var(--danger); }
+    .kpi.orange { border-color: #78350f; } .kpi.orange .v { color: var(--warning); }
+    .kpi.profitable, .kpi.excellent, .kpi.good { border-color: #166534; }
+    .kpi.profitable .v, .kpi.excellent .v, .kpi.good .v { color: var(--success); }
+    .kpi.negative, .kpi.very_sparse { border-color: #7f1d1d; }
+    .kpi.negative .v, .kpi.very_sparse .v { color: var(--danger); }
 
-    /* Signal cards (Section A/B) */
-    .signal-card { padding: 12px; border-bottom: 1px solid #0f172a; }
-    .signal-card.weak { opacity: 0.8; }
-    .signal-header {
-      display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
-      margin-bottom: 6px;
+    .sub {
+      margin-top: 12px; margin-bottom: 6px;
+      font-size: 0.6rem; font-weight: 700; letter-spacing: 1.5px;
+      color: var(--text-muted);
     }
-    .signal-idx { font-size: 0.65rem; color: var(--text-muted); }
-    .comp-name { font-size: 0.72rem; font-weight: 700; color: var(--text-primary); }
-    .weight-change { font-size: 0.65rem; color: var(--text-secondary); }
-    .weight-current { font-size: 0.65rem; color: var(--text-muted); }
-    .confidence-badge {
-      font-size: 0.55rem; font-weight: 700; padding: 2px 8px; border-radius: 3px;
-      letter-spacing: 1px;
+    .sub.green { color: #22c55e; }
+    .sub.orange { color: #f59e0b; }
+    .sub.blue { color: #3b82f6; }
+    .sub.red { color: #ef4444; }
+
+    .t { width: 100%; border-collapse: collapse; font-size: 0.62rem; }
+    .t th, .t td { text-align: left; padding: 4px 6px; border-bottom: 1px solid #0f172a; }
+    .t th { color: var(--text-muted); font-weight: 700; letter-spacing: 1px; font-size: 0.55rem; }
+    .t tr.danger td { background: rgba(239, 68, 68, 0.05); border-left: 2px solid #ef4444; }
+    .t tr.good td { background: rgba(34, 197, 94, 0.05); border-left: 2px solid #22c55e; }
+    .verdict { color: var(--text-secondary); font-style: italic; }
+
+    .kv-grid { display: flex; flex-direction: column; gap: 4px; margin-top: 10px; }
+    .kv { font-size: 0.6rem; }
+    .kv .k { color: var(--text-muted); margin-right: 6px; font-weight: 700; }
+
+    .heat-row { display: flex; gap: 8px; align-items: flex-start; margin-bottom: 6px; }
+    .heat-dir { width: 60px; font-size: 0.6rem; font-weight: 700; padding-top: 4px; }
+    .heat-cells { display: flex; gap: 4px; flex-wrap: wrap; flex: 1; }
+    .heat-cell {
+      padding: 4px 8px; border-radius: 3px; min-width: 100px;
+      display: flex; flex-direction: column; gap: 1px;
+      font-size: 0.55rem; color: white;
     }
+    .heat-cell.preliminary { opacity: 0.55; outline: 1px dashed rgba(255,255,255,0.4); }
+    .cell-key { font-weight: 700; letter-spacing: 0.5px; }
+    .cell-rate { font-size: 0.7rem; font-weight: 700; }
+    .cell-n { opacity: 0.8; }
+
+    .chips { display: flex; flex-wrap: wrap; gap: 4px; }
+    .chip {
+      font-size: 0.58rem; padding: 3px 8px; background: var(--bg-card);
+      border: 1px solid #1e293b; border-radius: 12px; color: var(--text-secondary);
+    }
+    .chip.warn { background: rgba(245, 158, 11, 0.15); color: #f59e0b; border-color: #78350f; }
+
+    .hour-bars { display: grid; grid-template-columns: repeat(24, 1fr); gap: 2px; }
+    .hour-bar {
+      padding: 6px 2px; text-align: center; font-size: 0.5rem; color: white;
+      display: flex; flex-direction: column; gap: 2px; border-radius: 2px;
+      min-height: 50px; justify-content: center;
+    }
+    .hour-bar.empty-hour { background: var(--bg-card) !important; color: var(--text-muted); border: 1px dashed #1e293b; }
+    .hour-label { font-weight: 700; }
+
+    .note { font-size: 0.6rem; color: var(--text-secondary); margin-top: 8px; padding: 6px 10px; background: var(--bg-card); border-left: 2px solid #1e293b; border-radius: 0 3px 3px 0; }
+    .note.warn { border-left-color: #f59e0b; color: #f59e0b; }
+    .note.muted { color: var(--text-muted); }
+
+    .action-card {
+      padding: 8px 10px; margin-bottom: 6px; background: var(--bg-card);
+      border: 1px solid #1e293b; border-radius: 4px;
+      font-size: 0.62rem;
+    }
+    .action-card.strong { border-left: 3px solid #22c55e; }
+    .action-card.weak { border-left: 3px solid #f59e0b; opacity: 0.85; display: flex; gap: 12px; align-items: center; }
+    .action-head { display: flex; gap: 10px; align-items: center; margin-bottom: 4px; flex-wrap: wrap; }
+    .action-type { font-size: 0.55rem; padding: 1px 6px; background: var(--bg-secondary); border-radius: 2px; color: var(--text-muted); letter-spacing: 1px; }
+    .action-key { font-weight: 700; color: var(--text-bright); }
+    .action-evidence { color: var(--text-secondary); }
+    .action-rec { color: var(--text-bright); margin-top: 4px; }
+    .confidence { font-size: 0.5rem; padding: 1px 6px; border-radius: 2px; letter-spacing: 1px; font-weight: 700; }
     .conf-high { background: rgba(34, 197, 94, 0.15); color: #22c55e; }
     .conf-medium { background: rgba(245, 158, 11, 0.15); color: #f59e0b; }
-    .conf-low { background: rgba(100, 116, 139, 0.15); color: #94a3b8; }
+    .conf-low, .conf-med { background: rgba(100, 116, 139, 0.15); color: #94a3b8; }
 
-    .signal-body { font-size: 0.63rem; color: var(--text-secondary); }
-    .signal-reason { margin-bottom: 4px; }
-    .signal-delta { font-weight: 600; margin-bottom: 6px; }
-    .regime-row { display: flex; gap: 6px; flex-wrap: wrap; }
-    .regime-chip {
-      font-size: 0.58rem; padding: 2px 8px; background: var(--bg-primary);
-      border-radius: 3px; color: var(--text-muted);
+    .tabs { display: flex; gap: 4px; margin-bottom: 8px; }
+    .tabs button {
+      background: var(--bg-card); border: 1px solid #1e293b; color: var(--text-secondary);
+      padding: 4px 10px; font-family: inherit; font-size: 0.6rem; cursor: pointer; border-radius: 3px;
     }
-    .weak-note { margin-top: 6px; font-style: italic; color: var(--text-muted); font-size: 0.6rem; }
-
-    /* Section C: Threshold table */
-    .threshold-table { padding: 12px; }
-    .thresh-row {
-      display: grid; grid-template-columns: 100px 55px 55px 55px 60px 80px 1fr;
-      gap: 8px; padding: 6px 0; font-size: 0.63rem; border-bottom: 1px solid #0f172a;
-      align-items: center;
-    }
-    .section-c .thresh-row {
-      grid-template-columns: 80px 70px 50px 1fr;
-      gap: 10px;
-    }
-    .thresh-row.header {
-      font-size: 0.58rem; color: var(--text-muted); letter-spacing: 1px; font-weight: 700;
-    }
-    .thresh-row.danger-row { border-left: 2px solid var(--danger); padding-left: 8px; }
-    .thresh-row.good-row { border-left: 2px solid var(--success); padding-left: 8px; }
-    .action-text { color: var(--text-muted); font-size: 0.6rem; }
-    .thresh-note {
-      padding: 10px 12px; font-size: 0.6rem; color: var(--text-muted);
-      border-top: 1px solid #1e293b; font-style: italic;
+    .tabs button.active { background: var(--accent); color: white; border-color: var(--accent); }
+    .src {
+      max-height: 480px; overflow: auto;
+      background: var(--bg-card); border: 1px solid #1e293b; border-radius: 4px;
+      padding: 10px; font-size: 0.6rem; line-height: 1.4; color: var(--text-secondary);
+      white-space: pre-wrap; word-break: break-word;
     }
 
-    /* Suppression section */
-    .suppression-summary { padding: 12px; font-size: 0.65rem; color: var(--text-secondary); }
-    .reason-label { font-weight: 700; color: var(--text-primary); font-size: 0.63rem; }
-
-    /* Section D */
-    .residual-stats { padding: 12px; font-size: 0.65rem; color: var(--text-secondary); display: flex; gap: 8px; flex-wrap: wrap; }
-    .explained-var { color: var(--accent); }
-    .suppression-insight { padding: 0 12px 12px; }
-    .insight-dominant { font-size: 0.7rem; color: var(--text-primary); padding: 8px 12px; background: var(--bg-card); border-left: 3px solid #ef4444; border-radius: 4px; }
-    .misleading-section { padding: 0 12px 12px; }
-    .misleading-row {
-      display: flex; gap: 10px; align-items: center; padding: 4px 0;
-      font-size: 0.63rem; border-bottom: 1px solid #0f172a;
-    }
-    .text-muted { color: var(--text-muted); }
-
-    /* Section E: Near-miss */
-    .nm-grid { grid-template-columns: 120px 80px 80px 60px 90px !important; }
-    .near-miss-zeros, .gap-analysis { padding: 0 12px 12px; }
-    .gap-row {
-      display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
-      padding: 4px 0; font-size: 0.62rem; border-bottom: 1px solid #0f172a;
-    }
-    .gap-score { font-weight: 700; color: var(--text-primary); }
-    .gap-delta { font-weight: 600; }
-    .gap-hypo { font-weight: 600; }
-    .gap-zeros { color: var(--text-muted); font-size: 0.58rem; }
-    .gap-mfe, .gap-speed { font-size: 0.58rem; color: var(--accent); }
-
-    /* Section F: Diagnostics */
-    .diag-section { padding: 12px; border-bottom: 1px solid #0f172a; }
-    .diag-section:last-child { border-bottom: none; }
-    .diag-grid { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 6px; }
-    .cluster-alert {
-      padding: 6px 10px; font-size: 0.63rem; border-left: 3px solid var(--danger);
-      background: var(--bg-card); margin-bottom: 4px; border-radius: 0 4px 4px 0;
-    }
-
-    .autopsy-insights { padding: 0 12px 12px; }
-    .insight-title {
-      font-size: 0.6rem; font-weight: 700; letter-spacing: 1.5px;
-      color: var(--text-muted); margin-bottom: 10px;
-    }
-    .insight-grid { display: flex; gap: 10px; flex-wrap: wrap; }
-    .insight-card {
-      flex: 1; min-width: 150px; padding: 12px; background: var(--bg-card);
-      border: 1px solid #1e293b; border-radius: 4px; text-align: center;
-    }
-    .insight-val { font-size: 1.3rem; font-weight: 700; }
-    .insight-lbl { font-size: 0.65rem; font-weight: 700; color: var(--text-primary); margin: 4px 0 2px; }
-    .insight-desc { font-size: 0.55rem; color: var(--text-muted); }
-
-    .candidates { padding: 0 12px 12px; }
-    .candidates-title {
-      font-size: 0.6rem; font-weight: 700; letter-spacing: 1.5px;
-      color: var(--text-muted); margin-bottom: 10px;
-    }
-    .candidate-card {
-      padding: 10px; margin-bottom: 8px; background: var(--bg-card);
-      border: 1px solid #1e293b; border-left: 3px solid #a855f7; border-radius: 4px;
-    }
-    .cand-name { font-size: 0.68rem; font-weight: 700; color: var(--text-primary); margin-bottom: 4px; }
-    .cand-desc { font-size: 0.62rem; color: var(--text-secondary); margin-bottom: 4px; }
-    .cand-evidence { font-size: 0.58rem; color: var(--text-muted); font-style: italic; }
-    .cand-status {
-      display: inline-block; margin-top: 4px; font-size: 0.55rem; padding: 2px 8px;
-      background: rgba(168, 85, 247, 0.15); color: #a855f7; border-radius: 3px;
-      font-weight: 700; letter-spacing: 1px;
-    }
-    .cand-source {
-      display: inline-block; margin-top: 4px; margin-left: 6px; font-size: 0.5rem; padding: 2px 6px;
-      background: rgba(239, 68, 68, 0.15); color: #ef4444; border-radius: 3px;
-      font-weight: 700; letter-spacing: 1px;
-    }
-    .cand-source.structural { background: rgba(100, 116, 139, 0.15); color: #94a3b8; }
-
-    .clustering-grid { display: flex; gap: 10px; padding: 0 12px 12px; }
-    .cluster-card {
-      flex: 1; padding: 10px; background: var(--bg-card);
-      border: 1px solid #1e293b; border-radius: 4px;
-    }
-    .cluster-title { font-size: 0.6rem; font-weight: 700; color: var(--text-muted); margin-bottom: 6px; }
-    .cluster-row {
-      display: flex; justify-content: space-between; font-size: 0.62rem;
-      padding: 2px 0; border-bottom: 1px solid #0f172a;
-    }
-
-    /* Sessions */
-    .sessions-table { padding: 12px; }
-    .sess-row {
-      display: grid; grid-template-columns: 120px repeat(5, 60px);
-      gap: 8px; padding: 4px 0; font-size: 0.63rem; border-bottom: 1px solid #0f172a;
-    }
-    .sess-row.header { font-size: 0.58rem; color: var(--text-muted); letter-spacing: 1px; }
-
-    /* Utilities */
     .green { color: var(--success) !important; }
     .red { color: var(--danger) !important; }
     .orange { color: var(--warning) !important; }
+    .blue { color: var(--accent) !important; }
+    ul { margin: 4px 0 0 18px; padding: 0; font-size: 0.62rem; line-height: 1.5; }
+    li { margin: 0; }
   `]
 })
-export class Backtest implements OnInit {
+export class Backtest implements OnInit, OnDestroy {
   report: any = null;
-  sessions: any[] = [];
+  staticConfig: any = null;
+  staticPlan: any = null;
   loading = false;
-  showSessions = false;
-  minEvents = 50;
+  error: string | null = null;
 
-  constructor(private cdr: ChangeDetectorRef) {}
+  fromInput = '';
+  toInput = '';
+  brainInput: ReportFilter['brain'] = 'pandas';
+  exchangeInput: ReportFilter['exchange'] = 'testnet';
+
+  includeAllSnapshots = false;
+  downloading = false;
+  exportError: string | null = null;
+
+  showStatic = false;
+  staticTab: 'config' | 'snapshot' | 'plan' = 'config';
+
+  private subs = new Subscription();
+
+  constructor(private store: BacktestStore, private cdr: ChangeDetectorRef) {}
 
   ngOnInit() {
-    this.loadReport();
-    this.loadSessions();
+    // Sensible default window: last 7 days, in local datetime-local format
+    const end = new Date();
+    const start = new Date(end.getTime() - 7 * 24 * 60 * 60 * 1000);
+    this.toInput = this.toLocalInputValue(end);
+    this.fromInput = this.toLocalInputValue(start);
+
+    this.subs.add(this.store.state$.subscribe((s) => {
+      this.report = s.report;
+      this.staticConfig = s.staticConfig;
+      this.staticPlan = s.staticPlan;
+      this.loading = s.loading;
+      this.error = s.error;
+      this.cdr.markForCheck();
+    }));
+    this.store.ensureLoaded();
   }
 
-  async loadReport() {
-    this.loading = true;
-    this.cdr.detectChanges();
+  ngOnDestroy() { this.subs.unsubscribe(); }
+
+  runReport() {
+    this.store.setFilter({
+      fromTs: this.fromInput || undefined,
+      toTs: this.toInput || undefined,
+      brain: this.brainInput,
+      exchange: this.exchangeInput,
+    });
+    this.store.refreshReport();
+  }
+
+  async downloadZip() {
+    this.exportError = null;
+    this.downloading = true;
+    this.cdr.markForCheck();
     try {
-      const res = await fetch('http://localhost:8000/api/backtest/report');
-      if (res.ok) this.report = await res.json();
-    } catch (e) {
-      console.error('[Backtest] Report load failed:', e);
+      const params = new URLSearchParams();
+      if (this.fromInput) params.set('from_ts', this.fromInput);
+      if (this.toInput) params.set('to_ts', this.toInput);
+      params.set('brain', this.brainInput);
+      params.set('exchange', this.exchangeInput);
+      if (this.includeAllSnapshots) params.set('include_all_snapshots', 'true');
+
+      const resp = await fetch(`${API_BASE}/api/backtest/v2/export?${params.toString()}`);
+      if (!resp.ok) {
+        let detail = `HTTP ${resp.status}`;
+        try { detail = (await resp.json())?.detail ?? detail; } catch {}
+        throw new Error(`Export failed: ${detail}`);
+      }
+      const blob = await resp.blob();
+
+      const cd = resp.headers.get('Content-Disposition') || '';
+      const m = cd.match(/filename="([^"]+)"/);
+      const filename = m ? m[1] : 'analysis_data.zip';
+
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (e: any) {
+      this.exportError = e?.message || 'Download failed';
     } finally {
-      this.loading = false;
-      this.cdr.detectChanges();
+      this.downloading = false;
+      this.cdr.markForCheck();
     }
   }
 
-  async loadSessions() {
-    try {
-      const res = await fetch('http://localhost:8000/api/backtest/sessions');
-      if (res.ok) this.sessions = await res.json();
-    } catch (e) {
-      console.error('[Backtest] Sessions load failed:', e);
-    }
-    this.cdr.detectChanges();
-  }
+  compLabel(key: string) { return COMPONENT_LABELS[key] || key; }
 
-  compLabel(key: string): string {
-    return COMP_LABELS[key] || key;
-  }
-
-  objectEntries(obj: Record<string, any>): [string, any][] {
+  objEntries(obj: Record<string, any> | null | undefined): [string, any][] {
     return obj ? Object.entries(obj) : [];
+  }
+
+  verdictClass(v: string | null | undefined): string {
+    if (!v) return '';
+    return v.toLowerCase();
+  }
+
+  /** Map a TP rate (0-100) to a heatmap colour. */
+  winRateColor(rate: number | null | undefined): string {
+    if (rate === null || rate === undefined) return '#1e293b';
+    // 0% red, 50% grey, 100% green
+    const r = rate <= 50 ? 220 : Math.round(220 - (rate - 50) * 4.4);
+    const g = rate >= 50 ? 180 : Math.round(rate * 3.6);
+    const b = 60;
+    return `rgb(${r},${g},${b})`;
+  }
+
+  private toLocalInputValue(d: Date): string {
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
   }
 }

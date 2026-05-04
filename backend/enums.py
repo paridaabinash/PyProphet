@@ -47,33 +47,34 @@ SignalTier = _EnumMap(["STRONG", "SCALP", "EXTENDED"])
 # 0 = STRONG, 1 = SCALP, 2 = EXTENDED
 
 # ── Brain Mode ───────────────────────────────────────────────────────
-BrainMode = _EnumMap(["pandas", "claude", "random"])
-# 0 = pandas, 1 = claude, 2 = random
+BrainMode = _EnumMap(["pandas", "claude"])
+# 0 = pandas, 1 = claude
 
 # ── Exchange Mode ────────────────────────────────────────────────────
 ExchangeMode = _EnumMap(["testnet", "live"])
 # 0 = testnet, 1 = live
 
 # ── Trade Status ─────────────────────────────────────────────────────
-TradeStatus = _EnumMap(["ACTIVE", "CLOSED_TP", "CLOSED_SL", "INVALIDATED"])
-# 0 = ACTIVE, 1 = CLOSED_TP, 2 = CLOSED_SL, 3 = INVALIDATED
+TradeStatus = _EnumMap(["ACTIVE", "CLOSED_TP", "CLOSED_SL", "INVALIDATED", "CLOSED_TRAIL"])
+# 0 = ACTIVE, 1 = CLOSED_TP, 2 = CLOSED_SL, 3 = INVALIDATED, 4 = CLOSED_TRAIL
 
-# ── Scoring Outcome (ScoringSnapshot.outcome) ────────────────────────
+# ── Scoring Outcome (v2 architecture) ────────────────────────────────
 ScoringOutcome = _EnumMap([
     "SIGNAL_STRONG",          # 0
     "SIGNAL_SCALP",           # 1
-    "GATE_MICRO_TREND",       # 2
+    "GATE_PRICE_ACTION",      # 2
     "GATE_VOLATILITY",        # 3
     "GATE_SPREAD",            # 4
     "SCORE_BELOW_THRESHOLD",  # 5
-    "SAFETY_COOLDOWN",        # 6
+    "GATE_COOLDOWN",          # 6
     "SAFETY_FEE",             # 7
     "SAFETY_OB_STALE",        # 8
     "INSUFFICIENT_DATA",      # 9
     "BLOCKED_COMBINATION",    # 10
-    "RANDOM_SIGNAL",          # 11
+    "RANDOM_SIGNAL",          # 11  (deprecated; index reserved for backward compat with historical DB rows)
     "CLAUDE_NOOP",            # 12
     "SIGNAL_EXTENDED",        # 13
+    "GATE_DATA_STALE",        # 14
 ])
 
 # ── Backtest Event Mode ──────────────────────────────────────────────

@@ -8,18 +8,26 @@ from typing import Protocol, TypedDict
 from backend.brain.market_state import MarketState
 
 
-class BrainResult(TypedDict):
+class BrainResult(TypedDict, total=False):
     """Standardised output from any brain module — only present when a signal fires."""
     direction: str       # "LONG" | "SHORT"
     score: float         # 0.0 – 100.0 (normalized)
-    signal_tier: str     # "STRONG" | "SCALP" | "EXTENDED"
-    ob_imbalance: float  # Order book imbalance at signal time (-1 to +1)
-    tick_momentum: float # Tick momentum score for analytics
-    entry: float         # Entry price
-    tp: float            # Take profit
-    sl: float            # Stop loss
-    time_limit_s: int    # Max trade duration in seconds
-    reason: str          # Human-readable signal breakdown
+    signal_tier: str     # "SCALP" | "STRONG" | "EXTENDED"
+    entry: float
+    tp: float | None     # None for trailing exits (EXTENDED tier)
+    sl: float
+    time_limit_s: int
+    reason: str
+
+    # v2 additions
+    exit_strategy: str   # "fixed" | "trailing"
+    tp_multiplier: float
+    trail_activate_distance: float | None
+    trail_distance: float | None
+
+    # Optional diagnostics (not required by lifecycle/persistence)
+    ob_imbalance: float
+    tick_momentum: float
 
 
 class BrainInterface(Protocol):

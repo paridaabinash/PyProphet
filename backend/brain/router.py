@@ -26,9 +26,6 @@ def _get_or_create_brain(mode: str) -> BrainInterface:
         elif mode == "claude":
             from backend.brain.claude_brain import ClaudeBrain
             _brains[mode] = ClaudeBrain()
-        elif mode == "random":
-            from backend.brain.random_brain import RandomBrain
-            _brains[mode] = RandomBrain()
         else:
             raise ValueError(f"Unknown brain mode: {mode}")
     return _brains[mode]

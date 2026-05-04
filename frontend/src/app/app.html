@@ -9,9 +9,10 @@
     <button [class.active]="activeView === 'backtest'" (click)="activeView = 'backtest'">BACKTEST</button>
   </div>
 
-  <!-- Main Content -->
+  <!-- Main Content. All views use *ngIf: every panel can mount/unmount cleanly
+       because state lives in root-scoped stores (SignalStore, LogStore,
+       TradeHistoryStore, BacktestStore, ModeStore). -->
   <div id="main-content">
-    <!-- Chart View -->
     <div *ngIf="activeView === 'chart'" style="height: 100%;">
       <as-split unit="percent" direction="horizontal" [gutterSize]="4">
         <as-split-area [size]="65">
@@ -36,12 +37,10 @@
       </as-split>
     </div>
 
-    <!-- Trades View -->
     <div *ngIf="activeView === 'trades'" style="height: 100%;">
       <app-trades></app-trades>
     </div>
 
-    <!-- Backtest View -->
     <div *ngIf="activeView === 'backtest'" style="height: 100%; overflow-y: auto;">
       <app-backtest></app-backtest>
     </div>

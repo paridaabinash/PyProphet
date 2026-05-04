@@ -50,15 +50,18 @@ async def get_analytics_dashboard(
     breakdown = await db.execute(
         select(
             func.count().label("total"),
-            func.sum(case((UserTrade.status == TradeStatus.to_int("CLOSED_TP"), 1), else_=0)).label("wins"),
+            func.sum(case((UserTrade.status == TradeStatus.to_int("CLOSED_TP"), 1), else_=0)).label("wins_tp"),
             func.sum(case((UserTrade.status == TradeStatus.to_int("CLOSED_SL"), 1), else_=0)).label("losses"),
+            func.sum(case((UserTrade.status == TradeStatus.to_int("CLOSED_TRAIL"), 1), else_=0)).label("wins_trail"),
             func.sum(case((UserTrade.status == TradeStatus.to_int("ACTIVE"), 1), else_=0)).label("active"),
             func.sum(case((UserTrade.status == TradeStatus.to_int("INVALIDATED"), 1), else_=0)).label("invalidated"),
         )
         .where(UserTrade.brain_mode == BrainMode.to_int(b), UserTrade.exchange_mode == ExchangeMode.to_int(e))
     )
     row = breakdown.first()
-    wins = row.wins or 0
+    wins_tp = row.wins_tp or 0
+    wins_trail = row.wins_trail or 0
+    wins = wins_tp + wins_trail
     losses = row.losses or 0
     active = row.active or 0
     invalidated = row.invalidated or 0
@@ -87,10 +90,10 @@ async def get_analytics_dashboard(
                 (UserTrade.realized_pnl_usdt < 0, UserTrade.realized_pnl_usdt), else_=0
             )).label("sum_losses"),
             func.avg(case(
-                (UserTrade.status == TradeStatus.to_int("CLOSED_TP"), UserTrade.realized_pnl_usdt), else_=None
+                (UserTrade.realized_pnl_usdt > 0, UserTrade.realized_pnl_usdt), else_=None
             )).label("avg_win"),
             func.avg(case(
-                (UserTrade.status == TradeStatus.to_int("CLOSED_SL"), UserTrade.realized_pnl_usdt), else_=None
+                (UserTrade.realized_pnl_usdt < 0, UserTrade.realized_pnl_usdt), else_=None
             )).label("avg_loss"),
         )
         .where(
@@ -139,7 +142,8 @@ async def get_analytics_dashboard(
             "total_signals_generated": total_signals,
             "win_rate_percentage": round(win_rate, 2),
             "trade_breakdown": {
-                "wins_tp": wins,
+                "wins_tp": wins_tp,
+                "wins_trail": wins_trail,
                 "losses_sl": losses,
                 "active_mid_trade": active,
                 "auto_invalidated": invalidated,
@@ -232,52 +236,6 @@ async def get_trade_history(
             for t in trades
         ],
         "pagination": {"total": total, "limit": limit, "offset": offset},
-    }
-
-
-@router.get("/equity-curve")
-async def get_equity_curve(
-    brain: str = Query(None),
-    exchange: str = Query(None),
-    db: AsyncSession = Depends(get_db),
-):
-    """Chronological equity curve for charting."""
-    b = brain or get_brain_mode()
-    e = exchange or get_exchange_mode()
-
-    rows = await db.execute(
-        select(
-            UserTrade.closed_at,
-            UserTrade.realized_pnl_usdt,
-            UserTrade.fee_usdt,
-            UserTrade.status,
-        )
-        .where(
-            UserTrade.brain_mode == BrainMode.to_int(b), UserTrade.exchange_mode == ExchangeMode.to_int(e),
-            UserTrade.status != TradeStatus.to_int("ACTIVE"),
-            UserTrade.realized_pnl_usdt.is_not(None),
-            UserTrade.closed_at.is_not(None),
-        )
-        .order_by(UserTrade.closed_at.asc())
-    )
-
-    cumulative = 0.0
-    curve = []
-    for r in rows.all():
-        cumulative += r.realized_pnl_usdt
-        curve.append({
-            "closed_at": r.closed_at.isoformat(),
-            "pnl": round(r.realized_pnl_usdt, 4),
-            "cumulative_pnl": round(cumulative, 4),
-            "balance": round(STARTING_BALANCE_USDT + cumulative, 4),
-            "status": TradeStatus.get_str(r.status),
-        })
-
-    return {
-        "starting_balance": STARTING_BALANCE_USDT,
-        "curve": curve,
-        "total_trades": len(curve),
-        "final_balance": round(STARTING_BALANCE_USDT + cumulative, 4) if curve else STARTING_BALANCE_USDT,
     }
 
 

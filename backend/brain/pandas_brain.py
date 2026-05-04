@@ -1,8 +1,14 @@
 """
-Pandas Scalp Brain — HFT-oriented scoring engine using tick-level data,
-order book imbalance, and micro price action signals.
+PandasScalpBrain — v2 Microstructure Exploitation Engine.
 
-Replaces the legacy lagging-indicator engine for scalp mode.
+Layer 0  — Hard gates (direction-agnostic)
+Layer 1  — Regime context (non-scoring)
+Layer 2  — Microstructure scoring (dual direction LONG + SHORT)
+Layer 3  — Tier qualification (regime-aware)
+Layer 4  — Target generation (score-scaled TP, structural SL)
+Layer 5  — Safety & execution (re-checks at emission)
+
+Every scored component exists for a documented market-mechanics reason.
 """
 from __future__ import annotations
 
@@ -12,891 +18,904 @@ from collections import deque
 import pandas as pd
 import pandas_ta as ta
 
-import numpy as np
+from backend.core import clock
 
 from backend.config import (
-    MICRO_TREND_CANDLES, MICRO_TREND_MIN_PAIRS,
+    # Layer 0
+    PRICE_ACTION_MIN_RANGE_PCT,
     VOLATILITY_ATR_PERIOD, VOLATILITY_AVG_PERIOD,
     VOLATILITY_RATIO_MIN, VOLATILITY_RATIO_MAX,
     SPREAD_MAX_PCT,
-    WEIGHT_OB_IMBALANCE, WEIGHT_TICK_MOMENTUM, WEIGHT_MICRO_SR,
-    WEIGHT_CANDLE_BODY, WEIGHT_BODY_ACCEL, WEIGHT_WICK_REJECTION,
-    WEIGHT_SWEEP_BONUS,
-    WEIGHT_VOLUME_CONFIRM, WEIGHT_LIQUIDATION, WEIGHT_HTF_CHANNEL,
+    OB_STALENESS_MS, TICK_STALENESS_MS, CANDLE_STALENESS_S,
+    SIGNAL_COOLDOWN_S,
+    # Layer 2 weights
+    WEIGHT_OB_PRESSURE, WEIGHT_OB_DELTA_FLOW,
+    WEIGHT_TICK_AGGRESSION, WEIGHT_TRADE_SIZE_SKEW,
+    WEIGHT_SPOOF_PENALTY, WEIGHT_LIQUIDATION, WEIGHT_SWEEP_BONUS,
     RAW_SCORE_TOTAL,
-    STRONG_THRESHOLD, SCALP_THRESHOLD,
-    STRONG_TP_MULT, STRONG_SL_MULT, SCALP_TP_MULT, SCALP_SL_MULT,
-    EXTENDED_SL_MULT, EXTENDED_LIQ_TP_RATIO, EXTENDED_MIN_RR,
-    MIN_RANGE_PCT, TICK_WINDOW_FOR_RANGE,
+    OB_PRESSURE_LEVEL_WEIGHTS, SPOOF_WALL_THRESHOLD_BTC, SPOOF_WINDOW_SNAPSHOTS,
+    TRADE_SIZE_LARGE_MULT,
+    # Layer 3
+    TIER_HTF_ALIGNED_EXTENDED, TIER_HTF_ALIGNED_STRONG, TIER_HTF_ALIGNED_SCALP,
+    TIER_HTF_AGAINST_SCALP, TIER_NEUTRAL_STRONG, TIER_NEUTRAL_SCALP,
+    # Layer 4
+    LIQ_PROXIMITY_MAX_PCT, LIQ_SL_BUFFER_PCT,
+    LIQ_OI_VELOCITY_MULT_MAX, LIQ_OI_VELOCITY_GAIN,
+    TP_MULT_SCALP_MIN, TP_MULT_SCALP_MAX,
+    TP_MULT_STRONG_MIN, TP_MULT_STRONG_MAX,
+    TP_MULT_EXTENDED_MIN, TP_MULT_EXTENDED_MAX,
+    SCALP_TP_PCT, SCALP_SL_PCT,
+    STRONG_TP_PCT, STRONG_SL_PCT,
+    TRAIL_ACTIVATE_PCT, TRAIL_DISTANCE_PCT, EXTENDED_INITIAL_SL_PCT,
+    STRUCTURAL_TP_CAP_RATIO,
+    # Time limits
     SCALP_TIME_LIMIT_S, STRONG_TIME_LIMIT_S, EXTENDED_TIME_LIMIT_S,
-    LIQ_PROXIMITY_MAX_PCT,
-    LIQ_OI_GROWTH_BONUS, LIQ_SCORE_THRESHOLD_FOR_EXTENDED,
-    HTF_CHANNEL_CANDLES_1M, HTF_CHANNEL_BLOCK_UPPER, HTF_CHANNEL_BLOCK_LOWER,
-    HTF_CHANNEL_BONUS_UPPER, HTF_CHANNEL_BONUS_LOWER,
 )
 from backend.brain.interface import BrainResult
 from backend.brain.market_state import MarketState
+from backend.brain.regime import RegimeProfile, compute_regime_profile
 from backend.brain.scoring_detail import (
     ScoringDetail,
-    OUTCOME_SIGNAL_STRONG, OUTCOME_SIGNAL_SCALP, OUTCOME_SIGNAL_EXTENDED,
-    OUTCOME_GATE_MICRO_TREND, OUTCOME_GATE_VOLATILITY, OUTCOME_GATE_SPREAD,
+    OUTCOME_GATE_PRICE_ACTION, OUTCOME_GATE_VOLATILITY, OUTCOME_GATE_SPREAD,
+    OUTCOME_GATE_DATA_STALE, OUTCOME_GATE_COOLDOWN,
     OUTCOME_SCORE_BELOW_THRESHOLD,
-    OUTCOME_SAFETY_COOLDOWN, OUTCOME_SAFETY_FEE, OUTCOME_SAFETY_OB_STALE,
+    OUTCOME_SAFETY_FEE, OUTCOME_SAFETY_OB_STALE,
+    OUTCOME_SIGNAL_SCALP, OUTCOME_SIGNAL_STRONG, OUTCOME_SIGNAL_EXTENDED,
     OUTCOME_INSUFFICIENT_DATA,
 )
-from backend.exchange.safety_locks import run_all_safety_checks, mark_signal_emitted
+from backend.exchange.safety_locks import (
+    check_fee_viability, check_orderbook_staleness,
+    last_signal_time, mark_signal_emitted,
+)
 
 scoring_logger = logging.getLogger("backend.services.scoring")
 
-# Maps safety block reason prefix → outcome constant
-_SAFETY_OUTCOME_MAP = {
-    "Throttled": OUTCOME_SAFETY_COOLDOWN,
-    "Fee guard": OUTCOME_SAFETY_FEE,
-    "OB stale": OUTCOME_SAFETY_OB_STALE,
+
+_TIER_TIME_LIMIT = {
+    "SCALP": SCALP_TIME_LIMIT_S,
+    "STRONG": STRONG_TIME_LIMIT_S,
+    "EXTENDED": EXTENDED_TIME_LIMIT_S,
+}
+
+_TIER_OUTCOME = {
+    "SCALP": OUTCOME_SIGNAL_SCALP,
+    "STRONG": OUTCOME_SIGNAL_STRONG,
+    "EXTENDED": OUTCOME_SIGNAL_EXTENDED,
 }
 
 
 class PandasScalpBrain:
-    """Full HFT scalp scoring engine: Layer 1 gates + Layer 2 10-component scorer."""
+    """v2 Microstructure Exploitation Engine."""
 
     async def evaluate(self, state: MarketState, replay_mode: bool = False) -> ScoringDetail:
-        df = state.get_candles_df()
+        df_1m = state.get_candles_df()
         price = state.current_price
 
-        if len(df) < MICRO_TREND_CANDLES + 10:
+        if len(df_1m) < VOLATILITY_AVG_PERIOD + VOLATILITY_ATR_PERIOD or price <= 0:
             return ScoringDetail(outcome=OUTCOME_INSUFFICIENT_DATA, current_price=price)
 
-        # ─── LAYER 1: GATEKEEPERS ─────────────────────────────────────
         scoring_logger.info("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
-        scoring_logger.info("LAYER 1: SCALP GATEKEEPERS")
+        scoring_logger.info("LAYER 0: HARD GATES")
         scoring_logger.info("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
 
-        direction, mt_counts = self._gate_micro_trend(df)
-        if direction is None:
-            scoring_logger.info("  [RESULT] Layer 1 KILLED — No clear micro trend❌")
+        # ─── Layer 0: cooldown (moved here from Layer 5) ───────────────
+        if not replay_mode:
+            elapsed = clock.get().time() - last_signal_time()
+            if last_signal_time() > 0 and elapsed < SIGNAL_COOLDOWN_S:
+                remaining = SIGNAL_COOLDOWN_S - elapsed
+                scoring_logger.info(f"  [GATE] Cooldown — {remaining:.0f}s remaining")
+                return ScoringDetail(
+                    outcome=OUTCOME_GATE_COOLDOWN,
+                    current_price=price,
+                    gate_cooldown_remaining_s=remaining,
+                )
+
+        # ─── Layer 0: data freshness ───────────────────────────────────
+        ob_age = state.orderbook_age_ms()
+        tick_age = state.tick_age_ms()
+        candle_age = state.latest_closed_candle_age_s()
+        fresh = (
+            ob_age <= OB_STALENESS_MS
+            and tick_age <= TICK_STALENESS_MS
+            and candle_age <= CANDLE_STALENESS_S
+        )
+        if not fresh:
+            now = clock.get().time()
+            ob_msg_age = (now - state.last_ob_msg_time) * 1000 if state.last_ob_msg_time > 0 else -1
+            kline_msg_age = (now - state.last_kline_1m_msg_time) * 1000 if state.last_kline_1m_msg_time > 0 else -1
+            scoring_logger.info(
+                f"  [GATE] Data stale — "
+                f"OB:{ob_age:.0f}ms (ws_msg:{ob_msg_age:.0f}ms ago) "
+                f"Tick:{tick_age:.0f}ms "
+                f"Candle:{candle_age:.0f}s (kline_msg:{kline_msg_age:.0f}ms ago)"
+            )
             return ScoringDetail(
-                outcome=OUTCOME_GATE_MICRO_TREND,
+                outcome=OUTCOME_GATE_DATA_STALE,
                 current_price=price,
-                gate_micro_trend_hh=mt_counts["hh"],
-                gate_micro_trend_hl=mt_counts["hl"],
-                gate_micro_trend_ll=mt_counts["ll"],
-                gate_micro_trend_lh=mt_counts["lh"],
+                gate_data_freshness_ok=False,
             )
 
-        vol_passed, vol_ratio = self._gate_volatility(df)
+        # ─── Layer 0: price action exists ─────────────────────────────
+        pa_passed, pa_range_pct = self._gate_price_action_exists(df_1m)
+        if not pa_passed:
+            scoring_logger.info(
+                f"  [GATE] Price action — range {pa_range_pct:.4f}% < min "
+                f"{PRICE_ACTION_MIN_RANGE_PCT*100:.4f}%"
+            )
+            return ScoringDetail(
+                outcome=OUTCOME_GATE_PRICE_ACTION,
+                current_price=price,
+                gate_price_action_range_pct=pa_range_pct,
+                gate_data_freshness_ok=True,
+            )
+
+        # ─── Layer 0: volatility ──────────────────────────────────────
+        vol_passed, vol_ratio = self._gate_volatility(df_1m)
         if not vol_passed:
-            scoring_logger.info("  [RESULT] Layer 1 KILLED — Volatility out of range❌")
+            scoring_logger.info(
+                f"  [GATE] Volatility — ratio {vol_ratio} outside "
+                f"[{VOLATILITY_RATIO_MIN}, {VOLATILITY_RATIO_MAX}]"
+            )
             return ScoringDetail(
                 outcome=OUTCOME_GATE_VOLATILITY,
                 current_price=price,
-                direction=direction,
-                gate_micro_trend_hh=mt_counts["hh"],
-                gate_micro_trend_hl=mt_counts["hl"],
-                gate_micro_trend_ll=mt_counts["ll"],
-                gate_micro_trend_lh=mt_counts["lh"],
+                gate_price_action_range_pct=pa_range_pct,
                 gate_volatility_ratio=vol_ratio,
+                gate_data_freshness_ok=True,
             )
 
+        # ─── Layer 0: spread ──────────────────────────────────────────
         spread_passed, spread_pct = self._gate_spread(state.orderbook_snapshots)
         if not spread_passed:
-            scoring_logger.info("  [RESULT] Layer 1 KILLED — Spread too wide❌")
+            scoring_logger.info(
+                f"  [GATE] Spread — {spread_pct:.4f}% > max {SPREAD_MAX_PCT}%"
+            )
             return ScoringDetail(
                 outcome=OUTCOME_GATE_SPREAD,
                 current_price=price,
-                direction=direction,
-                gate_micro_trend_hh=mt_counts["hh"],
-                gate_micro_trend_hl=mt_counts["hl"],
-                gate_micro_trend_ll=mt_counts["ll"],
-                gate_micro_trend_lh=mt_counts["lh"],
+                gate_price_action_range_pct=pa_range_pct,
                 gate_volatility_ratio=vol_ratio,
                 gate_spread_pct=spread_pct,
+                gate_data_freshness_ok=True,
             )
 
-        scoring_logger.info(f"  [RESULT] Layer 1 PASSED — Direction: {direction} {direction == 'LONG' and '↑' or '↓'} Vol Ratio: {vol_ratio:.2f} Spread: {spread_pct:.4f}% ✅")
-
-        # ─── LAYER 2: SCORING ENGINE ──────────────────────────────────
-        scoring_logger.info("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
-        scoring_logger.info("LAYER 2: SCALP SCORING (110 raw pts)")
-        scoring_logger.info("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
-
-        ob_score, ob_imbalance = self._score_ob_imbalance(state.orderbook_snapshots, direction)
-        tick_score, tick_momentum = self._score_tick_momentum(state.tick_buffer, direction)
-        liq_score, liq_result = self._score_liquidation(price, direction, state, state.get_htf_df_5m())
-        sr_score = self._score_micro_swing(df, price, direction)
-        body_score = self._score_candle_body(state.partial_candle, direction)
-        accel_score = self._score_body_acceleration(df, direction)
-        wick_score = self._score_wick_rejection(df, direction)
-        volume_score = self._score_volume_confirmation(df, direction)
-
-        raw_total = (
-            ob_score + tick_score + liq_score + sr_score + body_score +
-            accel_score + wick_score + volume_score
-        )
-        normalized = (raw_total / RAW_SCORE_TOTAL) * 100
-
-        scoring_logger.info(f"  ──────────────────────────────────")
         scoring_logger.info(
-            f"  RAW: {raw_total:.1f}/{RAW_SCORE_TOTAL} | "
-            f"NORMALIZED: {normalized:.1f}/100"
+            f"  [GATES PASSED] Range:{pa_range_pct:.4f}% Vol:{vol_ratio:.2f} "
+            f"Spread:{spread_pct:.4f}%"
         )
 
-        # Shared gate/component data for all downstream returns
+        # ─── Layer 1: regime context ──────────────────────────────────
+        scoring_logger.info("LAYER 1: REGIME CONTEXT")
+        regime = compute_regime_profile(state)
+
         base_detail = dict(
             current_price=price,
-            direction=direction,
-            gate_micro_trend_hh=mt_counts["hh"],
-            gate_micro_trend_hl=mt_counts["hl"],
-            gate_micro_trend_ll=mt_counts["ll"],
-            gate_micro_trend_lh=mt_counts["lh"],
+            gate_price_action_range_pct=pa_range_pct,
             gate_volatility_ratio=vol_ratio,
             gate_spread_pct=spread_pct,
-            score_ob_imbalance=ob_score,
-            score_tick_momentum=tick_score,
-            score_liquidation=liq_score,
-            score_micro_sr=sr_score,
-            score_candle_body=body_score,
-            score_body_accel=accel_score,
-            score_wick_rejection=wick_score,
-            score_volume_confirm=volume_score,
-            raw_total=raw_total,
-            normalized_score=normalized,
-            ob_imbalance_value=ob_imbalance,
-            tick_momentum_value=tick_momentum,
-            # Layer data for chart overlays — buy_side = swing highs, sell_side = swing lows
-            liq_zones=liq_result,   # already a dict, pass directly
+            gate_data_freshness_ok=True,
+            htf_trend=regime.htf_trend,
+            htf_strength=regime.htf_strength,
+            volatility_regime=regime.volatility_regime,
+            session=regime.session,
+            in_kill_zone=regime.in_kill_zone,
+            ls_ratio=regime.ls_ratio,
+            ls_extreme=regime.ls_extreme,
+            near_24h_high=regime.near_24h_high,
+            near_24h_low=regime.near_24h_low,
+            bias_modifier_long=regime.bias_modifier["LONG"],
+            bias_modifier_short=regime.bias_modifier["SHORT"],
         )
 
-        # ─── TIER CLASSIFICATION ──────────────────────────────────────
-        if normalized >= STRONG_THRESHOLD:
-            tier = "STRONG"
-        elif normalized >= SCALP_THRESHOLD:
-            tier = "SCALP"
+        # ─── Layer 2: dual-direction microstructure scoring ───────────
+        scoring_logger.info("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+        scoring_logger.info(f"LAYER 2: MICROSTRUCTURE SCORING (max {RAW_SCORE_TOTAL} pts)")
+        scoring_logger.info("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+
+        long_breakdown, long_raw, liq_levels_long = self._score_direction(
+            "LONG", state, df_1m, price,
+        )
+        short_breakdown, short_raw, liq_levels_short = self._score_direction(
+            "SHORT", state, df_1m, price,
+        )
+
+        long_norm_base = (long_raw / RAW_SCORE_TOTAL) * 100
+        short_norm_base = (short_raw / RAW_SCORE_TOTAL) * 100
+        long_norm = max(0.0, min(long_norm_base * regime.bias_modifier["LONG"], 100.0))
+        short_norm = max(0.0, min(short_norm_base * regime.bias_modifier["SHORT"], 100.0))
+
+        scoring_logger.info(
+            f"  [TOTALS] LONG raw:{long_raw:.1f} norm:{long_norm:.1f} | "
+            f"SHORT raw:{short_raw:.1f} norm:{short_norm:.1f}"
+        )
+
+        score_detail = dict(
+            score_ob_pressure_long=long_breakdown["ob_pressure"],
+            score_ob_pressure_short=short_breakdown["ob_pressure"],
+            score_ob_delta_flow_long=long_breakdown["ob_delta"],
+            score_ob_delta_flow_short=short_breakdown["ob_delta"],
+            score_tick_aggression_long=long_breakdown["tick_aggression"],
+            score_tick_aggression_short=short_breakdown["tick_aggression"],
+            score_trade_size_skew_long=long_breakdown["trade_size_skew"],
+            score_trade_size_skew_short=short_breakdown["trade_size_skew"],
+            score_spoof_long=long_breakdown["spoof"],
+            score_spoof_short=short_breakdown["spoof"],
+            score_liquidation_long=long_breakdown["liquidation"],
+            score_liquidation_short=short_breakdown["liquidation"],
+            score_sweep_long=long_breakdown["sweep"],
+            score_sweep_short=short_breakdown["sweep"],
+            long_raw_total=long_raw,
+            short_raw_total=short_raw,
+            long_normalized=long_norm,
+            short_normalized=short_norm,
+            liq_zones=liq_levels_long,
+        )
+
+        # ─── Layer 3: pick higher-scoring direction, qualify tier ──────
+        if long_norm >= short_norm:
+            direction = "LONG"
+            chosen_norm = long_norm
+            chosen_raw = long_raw
+            liq_levels = liq_levels_long
         else:
-            scoring_logger.info(f"  [NO TRADE] Score {normalized:.1f} below {SCALP_THRESHOLD} threshold")
-            return ScoringDetail(outcome=OUTCOME_SCORE_BELOW_THRESHOLD, **base_detail)
+            direction = "SHORT"
+            chosen_norm = short_norm
+            chosen_raw = short_raw
+            liq_levels = liq_levels_short
 
-        # ─── TARGET GENERATION ────────────────────────────────────────
-        tp, sl, tp_method = self._generate_micro_targets(state.tick_buffer, price, direction, tier, liq_result)
+        tier = self._qualify_tier(chosen_norm, regime, direction)
 
-        # ─── EXTENDED TIER UPGRADE ────────────────────────────────────
-        # If STRONG + liquidation score high enough, try to extend TP to liq zone
-        if tier == "STRONG" and liq_score >= LIQ_SCORE_THRESHOLD_FOR_EXTENDED:
-             if tp_method == "structural":
-                tier = "EXTENDED"
-                scoring_logger.info(
-                    f"  [TIER UPGRADE] STRONG → EXTENDED | "
-                    f"Structural TP at {tp:.2f}"
+        if tier is None:
+            scoring_logger.info(
+                f"  [NO TRADE] {direction} score {chosen_norm:.1f} fails tier qualification"
+            )
+            return ScoringDetail(
+                outcome=OUTCOME_SCORE_BELOW_THRESHOLD,
+                direction=direction,
+                raw_total=chosen_raw,
+                normalized_score=chosen_norm,
+                **base_detail,
+                **score_detail,
+            )
+
+        # ─── Layer 4: target generation ───────────────────────────────
+        atr = self._compute_atr(df_1m)
+        targets = self._generate_targets(price, direction, tier, chosen_norm, atr, liq_levels)
+        tp = targets["tp"]
+        sl = targets["sl"]
+
+        # ─── Layer 5: safety & execution ──────────────────────────────
+        if not replay_mode:
+            # Fee viability — skip when no fixed TP (EXTENDED trailing)
+            if tp is not None:
+                fee_ok, fee_reason = check_fee_viability(price, tp)
+                if not fee_ok:
+                    scoring_logger.info(f"  [SAFETY] {fee_reason}")
+                    return ScoringDetail(
+                        outcome=OUTCOME_SAFETY_FEE,
+                        direction=direction,
+                        raw_total=chosen_raw,
+                        normalized_score=chosen_norm,
+                        tier=tier,
+                        **base_detail,
+                        **score_detail,
+                    )
+
+            # OB freshness re-check at emission time
+            ob_ok, ob_reason = check_orderbook_staleness(state)
+            if not ob_ok:
+                scoring_logger.info(f"  [SAFETY] {ob_reason}")
+                return ScoringDetail(
+                    outcome=OUTCOME_SAFETY_OB_STALE,
+                    direction=direction,
+                    raw_total=chosen_raw,
+                    normalized_score=chosen_norm,
+                    tier=tier,
+                    **base_detail,
+                    **score_detail,
                 )
 
-        # ─── SAFETY CHECKS ───────────────────────────────────────────
-        # In replay_mode, skip safety checks entirely — they depend on live
-        # system state (cooldown timer, OB timestamps) which is wrong for replay.
-        if not replay_mode:
-            passed, block_reason = run_all_safety_checks(state, price, tp)
-            if not passed:
-                # Map block reason to outcome constant
-                outcome = OUTCOME_SAFETY_COOLDOWN
-                for prefix, oc in _SAFETY_OUTCOME_MAP.items():
-                    if block_reason.startswith(prefix):
-                        outcome = oc
-                        break
-                return ScoringDetail(outcome=outcome, **base_detail)
-
-        time_limits = {
-            "EXTENDED": EXTENDED_TIME_LIMIT_S,
-            "STRONG": STRONG_TIME_LIMIT_S,
-            "SCALP": SCALP_TIME_LIMIT_S,
-        }
-        time_limit = time_limits[tier]
+        time_limit = _TIER_TIME_LIMIT[tier]
 
         reason = (
-            f"OB:{ob_score:.0f} Tick:{tick_score:.0f} Liq:{liq_score:.0f} "
-            f"SR:{sr_score:.0f} Body:{body_score:.0f} Accel:{accel_score:.0f} "
-            f"Wick:{wick_score:.0f} Vol:{volume_score:.0f}"
+            f"OB:{long_breakdown['ob_pressure'] if direction=='LONG' else short_breakdown['ob_pressure']:.0f} "
+            f"Δ:{long_breakdown['ob_delta'] if direction=='LONG' else short_breakdown['ob_delta']:.0f} "
+            f"Tick:{long_breakdown['tick_aggression'] if direction=='LONG' else short_breakdown['tick_aggression']:.0f} "
+            f"Skew:{long_breakdown['trade_size_skew'] if direction=='LONG' else short_breakdown['trade_size_skew']:.0f} "
+            f"Liq:{long_breakdown['liquidation'] if direction=='LONG' else short_breakdown['liquidation']:.0f} "
+            f"Sweep:{long_breakdown['sweep'] if direction=='LONG' else short_breakdown['sweep']:.0f} "
+            f"Spoof:{long_breakdown['spoof'] if direction=='LONG' else short_breakdown['spoof']:.0f}"
         )
 
+        brain_result: BrainResult = {
+            "direction": direction,
+            "score": chosen_norm,
+            "signal_tier": tier,
+            "entry": price,
+            "tp": tp,
+            "sl": sl,
+            "time_limit_s": time_limit,
+            "reason": reason,
+            "exit_strategy": targets["exit_strategy"],
+            "tp_multiplier": targets["tp_multiplier"],
+            "trail_activate_distance": targets.get("trail_activate_distance"),
+            "trail_distance": targets.get("trail_distance"),
+            "ob_imbalance": 0.0,
+            "tick_momentum": 0.0,
+        }
+
         if not replay_mode:
+            tp_str = f"{tp:.2f}" if tp is not None else "TRAIL"
             scoring_logger.info(
-                f"  >>> {tier} {normalized:.0f}% {direction} | "
-                f"Entry: {price:.2f} | TP: {tp:.2f} | SL: {sl:.2f} | "
-                f"TimeLimit: {time_limit}s"
+                f"  >>> {tier} {chosen_norm:.0f}% {direction} | "
+                f"Entry:{price:.2f} TP:{tp_str} SL:{sl:.2f} | TimeLimit:{time_limit}s"
             )
             mark_signal_emitted()
 
-        brain_result = BrainResult(
+        return ScoringDetail(
+            outcome=_TIER_OUTCOME[tier],
             direction=direction,
-            score=normalized,
-            signal_tier=tier,
-            ob_imbalance=ob_imbalance,
-            tick_momentum=tick_momentum,
-            entry=price,
-            tp=tp,
-            sl=sl,
-            time_limit_s=time_limit,
-            reason=reason,
+            raw_total=chosen_raw,
+            normalized_score=chosen_norm,
+            tier=tier,
+            brain_result=brain_result,
+            **base_detail,
+            **score_detail,
         )
 
-        outcome_map = {
-            "EXTENDED": OUTCOME_SIGNAL_EXTENDED,
-            "STRONG": OUTCOME_SIGNAL_STRONG,
-            "SCALP": OUTCOME_SIGNAL_SCALP,
-        }
-        outcome = outcome_map[tier]
-        return ScoringDetail(outcome=outcome, brain_result=brain_result, **base_detail)
-
     # ═══════════════════════════════════════════════════════════════════
-    # LAYER 1: GATEKEEPERS
+    # LAYER 0 — HARD GATES
     # ═══════════════════════════════════════════════════════════════════
 
-    def _gate_micro_trend(self, df: pd.DataFrame) -> tuple[str | None, dict]:
-        """
-        Determines short-term direction from last 5 candles using consecutive
-        higher-highs/higher-lows (LONG) or lower-lows/lower-highs (SHORT).
-        Requires 3-of-4 consecutive pairs matching for a clear signal.
-
-        Returns (direction | None, counts_dict).
-        """
-        last_n = df.tail(MICRO_TREND_CANDLES)
-        highs = last_n['high'].values
-        lows = last_n['low'].values
-        n = len(highs)
-
-        hh = sum(1 for i in range(1, n) if highs[i] > highs[i - 1])
-        hl = sum(1 for i in range(1, n) if lows[i] > lows[i - 1])
-        lh = sum(1 for i in range(1, n) if highs[i] < highs[i - 1])
-        ll = sum(1 for i in range(1, n) if lows[i] < lows[i - 1])
-
-        counts = {"hh": hh, "hl": hl, "ll": ll, "lh": lh}
-        threshold = MICRO_TREND_MIN_PAIRS  # 3 of 4
-
-        if hh >= threshold and hl >= threshold:
-            scoring_logger.info(f"  1. Micro Trend   — LONG  | HH: {hh}/4 HL: {hl}/4")
-            return "LONG", counts
-        elif ll >= threshold and lh >= threshold:
-            scoring_logger.info(f"  1. Micro Trend   — SHORT | LL: {ll}/4 LH: {lh}/4")
-            return "SHORT", counts
-
-        scoring_logger.info(f"  1. Micro Trend   — NEUTRAL | HH:{hh} HL:{hl} LL:{ll} LH:{lh}")
-        return None, counts
+    def _gate_price_action_exists(self, df: pd.DataFrame) -> tuple[bool, float]:
+        """5-candle range / close >= PRICE_ACTION_MIN_RANGE_PCT."""
+        last_5 = df.tail(5)
+        rng = float(last_5["high"].max() - last_5["low"].min())
+        close = float(df["close"].iloc[-1])
+        if close <= 0:
+            return False, 0.0
+        range_pct = rng / close
+        return range_pct >= PRICE_ACTION_MIN_RANGE_PCT, range_pct
 
     def _gate_volatility(self, df: pd.DataFrame) -> tuple[bool, float | None]:
-        """
-        ATR ratio gate: current ATR vs 50-period average. Replaces ADX.
-        Returns (passed, ratio_value).
-        """
-        atr_series = ta.atr(df['high'], df['low'], df['close'], length=VOLATILITY_ATR_PERIOD)
+        """ATR ratio in [0.5, 2.0]. Average excludes the current bar."""
+        atr_series = ta.atr(df["high"], df["low"], df["close"], length=VOLATILITY_ATR_PERIOD)
         if atr_series is None or atr_series.empty:
-            scoring_logger.info("  2. Volatility    — FAILED | No ATR data")
             return False, None
-
         atr_current = atr_series.iloc[-1]
-        atr_avg = atr_series.rolling(VOLATILITY_AVG_PERIOD).mean().iloc[-1]
-
-        if pd.isna(atr_current) or pd.isna(atr_avg) or atr_avg == 0:
-            scoring_logger.info("  2. Volatility    — FAILED | ATR data insufficient")
+        if len(atr_series) < 2:
             return False, None
-
-        ratio = atr_current / atr_avg
-
-        if ratio < VOLATILITY_RATIO_MIN:
-            scoring_logger.info(f"  2. Volatility    — FAILED | Ratio {ratio:.2f} < {VOLATILITY_RATIO_MIN} (too quiet)")
+        atr_avg = atr_series.iloc[:-1].rolling(VOLATILITY_AVG_PERIOD).mean().iloc[-1]
+        if pd.isna(atr_current) or pd.isna(atr_avg) or atr_avg == 0:
+            return False, None
+        ratio = float(atr_current) / float(atr_avg)
+        if ratio < VOLATILITY_RATIO_MIN or ratio > VOLATILITY_RATIO_MAX:
             return False, ratio
-        if ratio > VOLATILITY_RATIO_MAX:
-            scoring_logger.info(f"  2. Volatility    — FAILED | Ratio {ratio:.2f} > {VOLATILITY_RATIO_MAX} (flash spike)")
-            return False, ratio
-
-        scoring_logger.info(f"  2. Volatility    — PASSED | Ratio {ratio:.2f} in [{VOLATILITY_RATIO_MIN}, {VOLATILITY_RATIO_MAX}]")
         return True, ratio
 
     def _gate_spread(self, snapshots: deque) -> tuple[bool, float | None]:
-        """
-        Reject if bid-ask spread is abnormally wide.
-        Returns (passed, spread_pct).
-        """
-        if not snapshots:
-            scoring_logger.info("  3. Spread Gate   — FAILED | No order book data")
+        """3-snapshot averaged spread vs mid price, < SPREAD_MAX_PCT (0.025%)."""
+        if len(snapshots) < 3:
             return False, None
-
-        latest = snapshots[-1]
-        if not latest["bids"] or not latest["asks"]:
-            scoring_logger.info("  3. Spread Gate   — FAILED | Empty order book")
-            return False, None
-
-        best_bid = latest["bids"][0][0]
-        best_ask = latest["asks"][0][0]
-
-        if best_bid == 0:
-            return False, None
-
-        spread_pct = (best_ask - best_bid) / best_bid * 100
-
-        if spread_pct > SPREAD_MAX_PCT:
-            scoring_logger.info(f"  3. Spread Gate   — FAILED | Spread {spread_pct:.4f}% > {SPREAD_MAX_PCT}%")
-            return False, spread_pct
-
-        scoring_logger.info(f"  3. Spread Gate   — PASSED | Spread {spread_pct:.4f}%")
-        return True, spread_pct
+        spreads_pct = []
+        for snap in list(snapshots)[-3:]:
+            if not snap["bids"] or not snap["asks"]:
+                return False, None
+            best_bid = snap["bids"][0][0]
+            best_ask = snap["asks"][0][0]
+            mid = (best_bid + best_ask) / 2.0
+            if mid <= 0:
+                return False, None
+            spreads_pct.append((best_ask - best_bid) / mid * 100)
+        avg_spread_pct = sum(spreads_pct) / len(spreads_pct)
+        return avg_spread_pct < SPREAD_MAX_PCT, avg_spread_pct
 
     # ═══════════════════════════════════════════════════════════════════
-    # LAYER 2: SCORING COMPONENTS
+    # LAYER 2 — MICROSTRUCTURE SCORING (per direction)
     # ═══════════════════════════════════════════════════════════════════
 
-    def _score_ob_imbalance(self, snapshots: deque, direction: str) -> tuple[float, float]:
+    def _score_direction(
+        self,
+        direction: str,
+        state: MarketState,
+        df_1m: pd.DataFrame,
+        price: float,
+    ) -> tuple[dict, float, dict]:
         """
-        Order Book Imbalance (25 pts).
-        Averages last 3 snapshots to resist spoofing.
+        Score one direction across all Layer 2 components.
+        Returns (breakdown_dict, raw_total, liq_levels_dict).
+        liq_levels carries the swing-pivot lists and direction-specific
+        nearest_above/nearest_below used by target generation.
         """
-        if len(snapshots) < 2:
-            scoring_logger.info(f"  OB Imbalance     — 0/{WEIGHT_OB_IMBALANCE} pts | Insufficient snapshots")
-            return 0.0, 0.0
+        breakdown = {
+            "ob_pressure": 0.0,
+            "ob_delta": 0.0,
+            "tick_aggression": 0.0,
+            "trade_size_skew": 0.0,
+            "spoof": 0.0,
+            "liquidation": 0.0,
+            "sweep": 0.0,
+        }
 
-        imbalances = []
-        for snap in snapshots:
-            bid_vol = sum(qty for _, qty in snap["bids"])
-            ask_vol = sum(qty for _, qty in snap["asks"])
-            total = bid_vol + ask_vol
-            if total > 0:
-                imbalances.append((bid_vol - ask_vol) / total)
-            else:
-                imbalances.append(0.0)
+        breakdown["ob_pressure"], _ = self._score_ob_pressure(state.orderbook_snapshots, direction)
+        breakdown["ob_delta"], _ = self._score_ob_delta_flow(state.orderbook_snapshots, direction)
+        breakdown["tick_aggression"], _ = self._score_tick_aggression(state.tick_buffer, direction)
+        breakdown["trade_size_skew"], _ = self._score_trade_size_skew(state.tick_buffer, direction)
+        breakdown["spoof"], _ = self._score_spoof_penalty(state.orderbook_snapshots, direction)
 
-        avg_imbalance = sum(imbalances) / len(imbalances)
+        liq_score, liq_zones = self._score_liquidation(price, direction, state, state.get_htf_df_5m(), df_1m)
+        breakdown["liquidation"] = liq_score
+        breakdown["sweep"] = self._score_sweep_event(df_1m, direction)
 
-        if direction == "LONG":
-            score = max(0, avg_imbalance) * WEIGHT_OB_IMBALANCE
-        else:
-            score = max(0, -avg_imbalance) * WEIGHT_OB_IMBALANCE
-
-        score = min(score, WEIGHT_OB_IMBALANCE)
-        scoring_logger.info(f"  OB Imbalance     — {score:.1f}/{WEIGHT_OB_IMBALANCE} pts | Imbalance: {avg_imbalance:+.3f}")
-        return score, avg_imbalance
-
-    def _score_tick_momentum(self, tick_buffer: deque, direction: str) -> tuple[float, float]:
-        """
-        Tick Momentum (20 pts).
-        Measures price acceleration using bounded formula to avoid divide-by-zero.
-        """
-        ticks = list(tick_buffer)
-        if len(ticks) < 10:
-            scoring_logger.info(f"  Tick Momentum    — 0/{WEIGHT_TICK_MOMENTUM} pts | Insufficient ticks ({len(ticks)})")
-            return 0.0, 0.0
-
-        prices = [t["price"] for t in ticks[-20:]]
-        mid = len(prices) // 2
-
-        early_move = prices[mid] - prices[0]
-        late_move = prices[-1] - prices[mid]
-
-        total_move = abs(late_move) + abs(early_move)
-        if total_move < 0.01:
-            scoring_logger.info(f"  Tick Momentum    — 0/{WEIGHT_TICK_MOMENTUM} pts | Negligible movement")
-            return 0.0, late_move
-
-        acceleration = (abs(late_move) - abs(early_move)) / total_move
-
-        direction_aligned = (
-            (late_move > 0 and direction == "LONG") or
-            (late_move < 0 and direction == "SHORT")
+        raw_total = (
+            breakdown["ob_pressure"]
+            + breakdown["ob_delta"]
+            + breakdown["tick_aggression"]
+            + breakdown["trade_size_skew"]
+            + breakdown["spoof"]            # negative penalty
+            + breakdown["liquidation"]
+            + breakdown["sweep"]
         )
+        raw_total = max(0.0, raw_total)
 
-        if not direction_aligned:
-            scoring_logger.info(f"  Tick Momentum    — 0/{WEIGHT_TICK_MOMENTUM} pts | Against direction")
-            return 0.0, late_move
+        scoring_logger.info(
+            f"  [{direction}] OB:{breakdown['ob_pressure']:.1f} "
+            f"Δ:{breakdown['ob_delta']:.1f} "
+            f"Tick:{breakdown['tick_aggression']:.1f} "
+            f"Skew:{breakdown['trade_size_skew']:.1f} "
+            f"Liq:{breakdown['liquidation']:.1f} "
+            f"Sweep:{breakdown['sweep']:.1f} "
+            f"Spoof:{breakdown['spoof']:.1f} "
+            f"= {raw_total:.1f}"
+        )
+        return breakdown, raw_total, liq_zones
 
-        score = max(0, acceleration) * WEIGHT_TICK_MOMENTUM
-        score = min(score, WEIGHT_TICK_MOMENTUM)
-        scoring_logger.info(f"  Tick Momentum    — {score:.1f}/{WEIGHT_TICK_MOMENTUM} pts | Accel: {acceleration:+.3f}")
-        return score, late_move
-
-    def _score_micro_swing(self, df: pd.DataFrame, price: float, direction: str) -> float:
+    # ─── Tier 1: OB Pressure Index (25 pts) ──────────────────────────
+    def _score_ob_pressure(self, snapshots: deque, direction: str) -> tuple[float, dict]:
         """
-        Micro Swing S/R (15 pts).
-        Price near swing low = good for LONG, near swing high = good for SHORT.
+        Per-level weighted imbalance with stability check (3-snapshot agreement).
+        Levels close to top of book carry execution intent — weighted higher.
         """
-        recent = df.tail(10)
-        swing_high = recent['high'].max()
-        swing_low = recent['low'].min()
-        price_range = swing_high - swing_low
+        if len(snapshots) < 3:
+            return 0.0, {}
 
-        if price_range == 0:
-            scoring_logger.info(f"  Micro Swing S/R  — 0/{WEIGHT_MICRO_SR} pts | Zero range")
-            return 0.0
+        weights = list(OB_PRESSURE_LEVEL_WEIGHTS)
+        recent3 = list(snapshots)[-3:]
+        snap_imbalances = []
+        for snap in recent3:
+            bids = snap["bids"][:5]
+            asks = snap["asks"][:5]
+            weighted_bid = sum(qty * w for (_, qty), w in zip(bids, weights))
+            weighted_ask = sum(qty * w for (_, qty), w in zip(asks, weights))
+            total = weighted_bid + weighted_ask
+            if total == 0:
+                snap_imbalances.append(0.0)
+            else:
+                snap_imbalances.append((weighted_bid - weighted_ask) / total)
+
+        signs = [1 if x > 0 else (-1 if x < 0 else 0) for x in snap_imbalances]
+        if not (signs[0] == signs[1] == signs[2]) or signs[0] == 0:
+            return 0.0, {"stable": False, "raw": snap_imbalances}
+
+        avg = sum(snap_imbalances) / 3
+        if direction == "LONG":
+            score_pct = max(0.0, avg)
+        else:
+            score_pct = max(0.0, -avg)
+        return min(score_pct * WEIGHT_OB_PRESSURE, WEIGHT_OB_PRESSURE), {"stable": True, "raw": avg}
+
+    # ─── Tier 1: OB Delta Flow (15 pts) ──────────────────────────────
+    def _score_ob_delta_flow(self, snapshots: deque, direction: str) -> tuple[float, dict]:
+        """Detects absorption / pulling between oldest and newest snapshot in buffer."""
+        if len(snapshots) < 3:
+            return 0.0, {}
+
+        snaps = list(snapshots)
+        s_old = snaps[0]
+        s_new = snaps[-1]
+
+        bid_old = sum(qty for _, qty in s_old["bids"][:3])
+        bid_new = sum(qty for _, qty in s_new["bids"][:3])
+        ask_old = sum(qty for _, qty in s_old["asks"][:3])
+        ask_new = sum(qty for _, qty in s_new["asks"][:3])
+
+        bid_delta = (bid_new - bid_old) / max(bid_old, 0.01)
+        ask_delta = (ask_new - ask_old) / max(ask_old, 0.01)
 
         if direction == "LONG":
-            distance = (price - swing_low) / price_range
-            if distance <= 0.15:
-                score = WEIGHT_MICRO_SR
-            elif distance <= 0.30:
-                score = WEIGHT_MICRO_SR * 0.5
-            else:
-                score = 0.0
+            absorption = max(0.0, bid_delta) + max(0.0, -ask_delta)
         else:
-            distance = (swing_high - price) / price_range
-            if distance <= 0.15:
-                score = WEIGHT_MICRO_SR
-            elif distance <= 0.30:
-                score = WEIGHT_MICRO_SR * 0.5
+            absorption = max(0.0, ask_delta) + max(0.0, -bid_delta)
+
+        absorption_capped = min(absorption, 0.5)
+        score = (absorption_capped / 0.5) * WEIGHT_OB_DELTA_FLOW
+        return score, {"bid_delta": bid_delta, "ask_delta": ask_delta}
+
+    # ─── Tier 1: Tick Aggression (12 pts) ────────────────────────────
+    def _score_tick_aggression(self, tick_buffer: deque, direction: str) -> tuple[float, dict]:
+        """Volume-weighted aggression ratio + arrival rate component."""
+        ticks = list(tick_buffer)
+        if len(ticks) < 20:
+            return 0.0, {}
+
+        recent = ticks[-30:]
+        up_vol = 0.0
+        down_vol = 0.0
+        for i in range(1, len(recent)):
+            delta = recent[i]["price"] - recent[i - 1]["price"]
+            if delta > 0:
+                up_vol += recent[i]["volume"]
+            elif delta < 0:
+                down_vol += recent[i]["volume"]
+
+        total = up_vol + down_vol
+        if total == 0:
+            return 0.0, {}
+
+        aggression = (up_vol - down_vol) / total
+        if direction == "LONG":
+            agg_aligned = max(0.0, aggression)
+        else:
+            agg_aligned = max(0.0, -aggression)
+
+        now = ticks[-1]["timestamp"]
+        last_5s = [t for t in ticks if now - t["timestamp"] < 5]
+        last_30s = [t for t in ticks if now - t["timestamp"] < 30]
+
+        if len(last_30s) < 5:
+            arrival_factor = 0.5
+        else:
+            rate_5s = len(last_5s) / 5
+            rate_30s = len(last_30s) / 30
+            arrival_factor = min(1.0, rate_5s / max(rate_30s, 0.1) / 2)
+
+        score_pct = 0.7 * agg_aligned + 0.3 * arrival_factor
+        score = min(score_pct * WEIGHT_TICK_AGGRESSION, WEIGHT_TICK_AGGRESSION)
+        return score, {"aggression": aggression, "arrival_factor": arrival_factor}
+
+    # ─── Tier 1: Trade Size Skew (5 pts) ─────────────────────────────
+    def _score_trade_size_skew(self, tick_buffer: deque, direction: str) -> tuple[float, dict]:
+        """Detect institutional fragmentation pattern (chart-invisible)."""
+        last_n = list(tick_buffer)[-30:]
+        if len(last_n) < 20:
+            return 0.0, {}
+
+        sizes = sorted(t["volume"] for t in last_n)
+        median_size = sizes[len(sizes) // 2]
+        if median_size == 0:
+            return 0.0, {}
+
+        aligned_small = 0
+        aligned_large = 0
+        for i in range(1, len(last_n)):
+            delta = last_n[i]["price"] - last_n[i - 1]["price"]
+            aligned = (
+                (delta > 0 and direction == "LONG")
+                or (delta < 0 and direction == "SHORT")
+            )
+            if not aligned:
+                continue
+            if last_n[i]["volume"] > TRADE_SIZE_LARGE_MULT * median_size:
+                aligned_large += 1
             else:
-                score = 0.0
+                aligned_small += 1
 
-        scoring_logger.info(f"  Micro Swing S/R  — {score:.1f}/{WEIGHT_MICRO_SR} pts | Distance: {distance:.2f}")
-        return score
-
-    def _score_candle_body(self, partial_candle: dict | None, direction: str) -> float:
-        """
-        Candle Body Pressure (10 pts).
-        Strong body with small wick = conviction move.
-        """
-        if not partial_candle:
-            scoring_logger.info(f"  Candle Body      — 0/{WEIGHT_CANDLE_BODY} pts | No partial candle")
-            return 0.0
-
-        open_ = partial_candle["open"]
-        high = partial_candle["high"]
-        low = partial_candle["low"]
-        close = partial_candle["close"]
-
-        total_range = high - low
-        if total_range == 0:
-            scoring_logger.info(f"  Candle Body      — 0/{WEIGHT_CANDLE_BODY} pts | Zero range")
-            return 0.0
-
-        body = abs(close - open_)
-        body_ratio = body / total_range
-
-        is_bullish = close > open_
-        is_bearish = close < open_
-
-        if (direction == "LONG" and is_bullish) or (direction == "SHORT" and is_bearish):
-            score = body_ratio * WEIGHT_CANDLE_BODY
+        if aligned_small >= 8 and aligned_large >= 1:
+            score = float(WEIGHT_TRADE_SIZE_SKEW)              # 5.0
+        elif aligned_small >= 5 and aligned_large >= 1:
+            score = WEIGHT_TRADE_SIZE_SKEW * 0.7               # 3.5
+        elif aligned_small >= 5:
+            score = WEIGHT_TRADE_SIZE_SKEW * 0.4               # 2.0
         else:
             score = 0.0
 
-        scoring_logger.info(f"  Candle Body      — {score:.1f}/{WEIGHT_CANDLE_BODY} pts | Ratio: {body_ratio:.2f}")
-        return score
+        return score, {
+            "aligned_small": aligned_small,
+            "aligned_large": aligned_large,
+            "median_size": median_size,
+        }
 
-    def _score_body_acceleration(self, df: pd.DataFrame, direction: str) -> float:
-        """
-        Body Acceleration (10 pts).
-        Are candle bodies getting bigger (acceleration) or smaller (exhaustion)?
-        """
-        last_5 = df.tail(5)
-        bodies = abs(last_5['close'] - last_5['open'])
+    # ─── Tier 1: Spoof Detection (-10 penalty) ───────────────────────
+    def _score_spoof_penalty(self, snapshots: deque, direction: str) -> tuple[float, dict]:
+        """Penalty proportional to vanished wall size relative to remaining depth."""
+        if len(snapshots) < SPOOF_WINDOW_SNAPSHOTS:
+            return 0.0, {}
 
-        early_avg = bodies.iloc[:2].mean()
-        late_avg = bodies.iloc[3:].mean()
+        snaps = list(snapshots)
+        s_old = snaps[-SPOOF_WINDOW_SNAPSHOTS]
+        s_new = snaps[-1]
 
-        if early_avg == 0:
-            scoring_logger.info(f"  Body Accel       — 0/{WEIGHT_BODY_ACCEL} pts | No early body data")
-            return 0.0
+        vanished_bid = 0.0
+        for (price_old, qty_old), (price_new, qty_new) in zip(s_old["bids"], s_new["bids"]):
+            if qty_old > SPOOF_WALL_THRESHOLD_BTC and qty_new < qty_old * 0.3:
+                vanished_bid = max(vanished_bid, qty_old - qty_new)
 
-        accel_ratio = late_avg / early_avg
+        vanished_ask = 0.0
+        for (price_old, qty_old), (price_new, qty_new) in zip(s_old["asks"], s_new["asks"]):
+            if qty_old > SPOOF_WALL_THRESHOLD_BTC and qty_new < qty_old * 0.3:
+                vanished_ask = max(vanished_ask, qty_old - qty_new)
 
-        last_candle = last_5.iloc[-1]
-        aligned = (
-            (direction == "LONG" and last_candle['close'] > last_candle['open']) or
-            (direction == "SHORT" and last_candle['close'] < last_candle['open'])
-        )
+        total_bid_depth = sum(qty for _, qty in s_new["bids"])
+        total_ask_depth = sum(qty for _, qty in s_new["asks"])
 
-        if not aligned or accel_ratio < 1.0:
-            scoring_logger.info(f"  Body Accel       — 0/{WEIGHT_BODY_ACCEL} pts | Ratio: {accel_ratio:.2f} aligned: {aligned}")
-            return 0.0
+        penalty = 0.0
+        if direction == "LONG" and vanished_bid > 0 and total_bid_depth > 0:
+            relative_severity = vanished_bid / (total_bid_depth + vanished_bid)
+            penalty = -min(relative_severity * (WEIGHT_SPOOF_PENALTY * 2), WEIGHT_SPOOF_PENALTY)
+        elif direction == "SHORT" and vanished_ask > 0 and total_ask_depth > 0:
+            relative_severity = vanished_ask / (total_ask_depth + vanished_ask)
+            penalty = -min(relative_severity * (WEIGHT_SPOOF_PENALTY * 2), WEIGHT_SPOOF_PENALTY)
 
-        score = min(1.0, (accel_ratio - 1.0)) * WEIGHT_BODY_ACCEL
-        scoring_logger.info(f"  Body Accel       — {score:.1f}/{WEIGHT_BODY_ACCEL} pts | Ratio: {accel_ratio:.2f}")
-        return score
+        return penalty, {
+            "vanished_bid": vanished_bid,
+            "vanished_ask": vanished_ask,
+            "total_bid_depth": total_bid_depth,
+            "total_ask_depth": total_ask_depth,
+        }
 
-    def _score_wick_rejection(self, df: pd.DataFrame, direction: str) -> float:
-        """
-        Wick Rejection (8 pts).
-        Long lower wicks = buyers rejecting lower prices = bullish.
-        Long upper wicks = sellers rejecting higher prices = bearish.
-        """
-        last_3 = df.tail(3)
-        total_ranges = last_3['high'] - last_3['low']
-
-        safe_ranges = total_ranges.replace(0, 1)
-
-        lower_wicks = last_3[['open', 'close']].min(axis=1) - last_3['low']
-        upper_wicks = last_3['high'] - last_3[['open', 'close']].max(axis=1)
-
-        if direction == "LONG":
-            avg_ratio = (lower_wicks / safe_ranges).mean()
-        else:
-            avg_ratio = (upper_wicks / safe_ranges).mean()
-
-        score = avg_ratio * WEIGHT_WICK_REJECTION
-        score = min(score, WEIGHT_WICK_REJECTION)
-
-         # ── Liquidity Sweep Bonus (new) ────────────────────────────────────
-        sweep_bonus = 0.0
-        if len(df) >= 6:
-            current = df.iloc[-1]
-            prior_5 = df.iloc[-6:-1]
-            body_bearish = current['close'] < current['open']
-            body_bullish = current['close'] > current['open']
-
-            if direction == "SHORT":
-                if current['high'] > prior_5['high'].max() and body_bearish:
-                    sweep_bonus = WEIGHT_SWEEP_BONUS
-                    scoring_logger.info(
-                        f"  Sweep Bonus      — SHORT confirmed | "
-                        f"Swept ${prior_5['high'].max():.0f}"
-                    )
-
-            elif direction == "LONG":
-                if current['low'] < prior_5['low'].min() and body_bullish:
-                    sweep_bonus = WEIGHT_SWEEP_BONUS
-                    scoring_logger.info(
-                        f"  Sweep Bonus      — LONG confirmed | "
-                        f"Swept ${prior_5['low'].min():.0f}"
-                    )
-
-        total = score + sweep_bonus
-        scoring_logger.info(
-            f"  Wick Rejection   — {score:.1f}/{WEIGHT_WICK_REJECTION} pts | "
-            f"Ratio: {avg_ratio:.2f} | Sweep bonus: {sweep_bonus:.0f}"
-        )
-        return total
-
-    def _score_volume_confirmation(self, df: pd.DataFrame, direction: str) -> float:
-        """
-        Volume Confirmation (7 pts).
-        Volume should be higher on candles moving in our direction.
-        """
-        last_5 = df.tail(5)
-        is_bullish = last_5['close'] > last_5['open']
-
-        up_volume = last_5.loc[is_bullish, 'volume'].mean() if is_bullish.any() else 0
-        down_volume = last_5.loc[~is_bullish, 'volume'].mean() if (~is_bullish).any() else 0
-
-        if direction == "LONG":
-            if down_volume == 0:
-                ratio = 2.0
-            else:
-                ratio = up_volume / (down_volume + 1e-10)
-        else:
-            if up_volume == 0:
-                ratio = 2.0
-            else:
-                ratio = down_volume / (up_volume + 1e-10)
-
-        score = min(1.0, ratio / 2.0) * WEIGHT_VOLUME_CONFIRM
-        scoring_logger.info(f"  Volume Confirm   — {score:.1f}/{WEIGHT_VOLUME_CONFIRM} pts | Ratio: {ratio:.2f}")
-        return score
-
+    # ─── Tier 2: Liquidation Proximity (15 pts) ───────────────────────
     def _find_htf_liquidity_levels(
         self, df: pd.DataFrame, swing_n: int = 5
     ) -> tuple[list[float], list[float]]:
-        """
-        Identify buy-side and sell-side liquidity from swing points.
-
-        swing_n: candles required on each side to confirm a pivot.
-        With 5m candles and swing_n=5, each level is confirmed by
-        25 minutes of price action on each side — avoids noise.
-        Use swing_n=10 for stronger structural levels only.
-
-        Buy-side  = swing highs (short traders' stops sit just above these)
-        Sell-side = swing lows  (long traders' stops sit just below these)
-        """
-        buy_side:  list[float] = []
+        if df.empty:
+            return [], []
+        buy_side: list[float] = []
         sell_side: list[float] = []
-
-        highs = df['high'].values
-        lows  = df['low'].values
-
+        highs = df["high"].values
+        lows = df["low"].values
         for i in range(swing_n, len(df) - swing_n):
-            # Swing high: highest in a window of (2*swing_n + 1) candles
-            if highs[i] == highs[i - swing_n : i + swing_n + 1].max():
+            if highs[i] == highs[i - swing_n: i + swing_n + 1].max():
                 buy_side.append(float(highs[i]))
-
-            # Swing low: lowest in same window
-            if lows[i] == lows[i - swing_n : i + swing_n + 1].min():
+            if lows[i] == lows[i - swing_n: i + swing_n + 1].min():
                 sell_side.append(float(lows[i]))
-
         return buy_side, sell_side
 
     def _distance_to_score(self, distance_pct: float) -> float:
-        """
-        Linear decay: 1.0 at 0% distance → 0.0 at LIQ_PROXIMITY_MAX_PCT (2%).
-        Smooth — no arbitrary step tiers.
-        """
         if distance_pct >= LIQ_PROXIMITY_MAX_PCT:
             return 0.0
         return 1.0 - (distance_pct / LIQ_PROXIMITY_MAX_PCT)
 
+    def _oi_velocity_directional(
+        self, state: MarketState, direction: str, df_1m: pd.DataFrame
+    ) -> float:
+        if len(state.oi_history) < 3:
+            return 0.0
+        recent = list(state.oi_history)[-3:]
+        if recent[0] == 0:
+            return 0.0
+        span_s = 60.0
+        oi_velocity_pct = ((recent[-1] - recent[0]) / recent[0]) / span_s
+        if oi_velocity_pct <= 0:
+            return 0.0
+
+        if len(df_1m) < 2:
+            return 0.0
+        price_then = df_1m["close"].iloc[-3] if len(df_1m) >= 3 else df_1m["close"].iloc[-2]
+        price_now = df_1m["close"].iloc[-1]
+        price_change = price_now - price_then
+
+        if direction == "LONG" and price_change > 0:
+            return oi_velocity_pct
+        if direction == "SHORT" and price_change < 0:
+            return oi_velocity_pct
+        return 0.0
+
     def _score_liquidation(
         self,
-        price:     float,
+        price: float,
         direction: str,
-        state:     MarketState,
-        df:        pd.DataFrame,    # 5m candles from state.get_htf_df_5m()
+        state: MarketState,
+        df_5m: pd.DataFrame,
+        df_1m: pd.DataFrame,
     ) -> tuple[float, dict]:
-        """
-        Liquidation Proximity (15 pts).
-
-        Uses HTF swing highs/lows as fixed anchors for real stop/liquidation clusters.
-        Two-sided scoring per direction:
-
-        LONG:
-          Primary   (0.6 weight) — sell-side level BELOW price.
-            A swing low below means long traders placed stops just under it.
-            Price sitting above it = those stops haven't fired = structural support.
-            The closer price is to that swept level, the stronger the bounce fuel.
-
-          Secondary (0.4 weight) — buy-side level ABOVE price.
-            An unswept swing high above = short traders' stops clustered just above it.
-            Acts as a magnet — if price approaches, those stops fire as market buys,
-            accelerating the move. Scored lower than foundation because it is a
-            future target, not a confirmed support.
-
-        SHORT:
-          Primary   (0.6 weight) — buy-side level ABOVE price  (mirror of LONG logic)
-          Secondary (0.4 weight) — sell-side level BELOW price (mirror of LONG logic)
-
-        The 0.6 / 0.4 split ensures the trade always needs a structural foundation
-        beneath/above it to score well. The secondary magnet alone cannot push the
-        score high enough to fire a signal without the foundation.
-        """
+        """Liquidation Proximity (15 pts) with directional OI velocity bonus."""
         result = {
-            "buy_side":      [],     # all detected swing highs
-            "sell_side":     [],     # all detected swing lows
-            "nearest_below": None,   # closest level below price (sell-side)
-            "nearest_above": None,   # closest level above price (buy-side)
-            "below_score":   0.0,    # points contributed by the below level
-            "above_score":   0.0,    # points contributed by the above level
-            "final_score":   0.0,    # after OI bonus and cap
+            "buy_side": [],
+            "sell_side": [],
+            "nearest_below": None,
+            "nearest_above": None,
+            "below_score": 0.0,
+            "above_score": 0.0,
+            "final_score": 0.0,
         }
 
-        # ── Step 1: Detect swing levels ───────────────────────────────────────────
-        # swing_n=5 on 5m candles = level confirmed by 25 minutes on each side.
-        # If you later add a dedicated 15m/1h HTF feed to MarketState, pass that
-        # df here instead and reduce swing_n back to 3.
-        buy_side, sell_side = self._find_htf_liquidity_levels(df, swing_n=5)
-
+        buy_side, sell_side = self._find_htf_liquidity_levels(df_5m, swing_n=5)
         if not buy_side and not sell_side:
-            scoring_logger.info(
-                f"  Liquidation      — 0/{WEIGHT_LIQUIDATION} pts | No swing levels found"
-            )
             return 0.0, result
 
-        result["buy_side"]  = buy_side
+        result["buy_side"] = buy_side
         result["sell_side"] = sell_side
 
-        # ── Step 2: Foundation score (primary — 0.6 weight) ──────────────────────
-        below_score   = 0.0
-        above_score   = 0.0
+        below_score = 0.0
+        above_score = 0.0
         nearest_below = None
         nearest_above = None
 
         if direction == "LONG":
-            # Primary: sell-side (swing lows) BELOW — structural support
             candidates = [l for l in sell_side if l < price]
             if candidates:
-                nearest_below = max(candidates)          # closest swing low below price
+                nearest_below = max(candidates)
                 dist = (price - nearest_below) / price
                 below_score = self._distance_to_score(dist) * WEIGHT_LIQUIDATION * 0.6
-
-            # Secondary: buy-side (swing highs) ABOVE — short-stop magnet
             candidates = [l for l in buy_side if l > price]
             if candidates:
-                nearest_above = min(candidates)          # closest swing high above price
+                nearest_above = min(candidates)
                 dist = (nearest_above - price) / price
                 above_score = self._distance_to_score(dist) * WEIGHT_LIQUIDATION * 0.4
-
-        elif direction == "SHORT":
-            # Primary: buy-side (swing highs) ABOVE — structural resistance
+        else:
             candidates = [l for l in buy_side if l > price]
             if candidates:
-                nearest_above = min(candidates)          # closest swing high above price
+                nearest_above = min(candidates)
                 dist = (nearest_above - price) / price
                 above_score = self._distance_to_score(dist) * WEIGHT_LIQUIDATION * 0.6
-
-            # Secondary: sell-side (swing lows) BELOW — long-stop magnet
             candidates = [l for l in sell_side if l < price]
             if candidates:
-                nearest_below = max(candidates)          # closest swing low below price
+                nearest_below = max(candidates)
                 dist = (price - nearest_below) / price
                 below_score = self._distance_to_score(dist) * WEIGHT_LIQUIDATION * 0.4
 
         result["nearest_below"] = nearest_below
         result["nearest_above"] = nearest_above
-        result["below_score"]   = round(below_score, 2)
-        result["above_score"]   = round(above_score, 2)
+        result["below_score"] = round(below_score, 2)
+        result["above_score"] = round(above_score, 2)
 
         score = below_score + above_score
 
-        # ── Step 3: OI growth bonus ───────────────────────────────────────────────
-        # More open interest = more positions available to cascade at these levels.
-        # Applied as a multiplier only when a base score already exists —
-        # OI growth cannot manufacture a signal from zero structural evidence.
-        if score > 0 and len(state.oi_history) >= 5:
-            oldest = state.oi_history[-5]
-            if oldest > 0:
-                oi_trend = state.oi_history[-1] / oldest
-                if oi_trend > 1.02:
-                    score *= LIQ_OI_GROWTH_BONUS
+        # Directional OI velocity multiplier
+        oi_v = self._oi_velocity_directional(state, direction, df_1m)
+        if oi_v > 0 and score > 0:
+            multiplier = min(1.0 + (oi_v * LIQ_OI_VELOCITY_GAIN), LIQ_OI_VELOCITY_MULT_MAX)
+            score *= multiplier
 
         score = min(score, WEIGHT_LIQUIDATION)
         result["final_score"] = round(score, 2)
-
-        # ── Logging ───────────────────────────────────────────────────────────────
-        below_str = (
-            f"${nearest_below:.0f} ({(price - nearest_below) / price * 100:.2f}%) "
-            f"[{below_score:.1f}pt]"
-            if nearest_below else "none"
-        )
-        above_str = (
-            f"${nearest_above:.0f} ({(nearest_above - price) / price * 100:.2f}%) "
-            f"[{above_score:.1f}pt]"
-            if nearest_above else "none"
-        )
-        scoring_logger.info(
-            f"  Liquidation      — {score:.1f}/{WEIGHT_LIQUIDATION} pts | "
-            f"Below: {below_str} | Above: {above_str}"
-        )
         return score, result
-    
-    # ═══════════════════════════════════════════════════════════════════
-    # TARGET GENERATION
-    # ═══════════════════════════════════════════════════════════════════
 
-    def _generate_micro_targets(
-        self,
-        tick_buffer: deque,
-        entry:       float,
-        direction:   str,
-        tier:        str,
-        liq_result:  dict,
-    ) -> tuple[float, float]:
+    # ─── Tier 2: Sweep Event (10 pts) ─────────────────────────────────
+    def _score_sweep_event(self, df: pd.DataFrame, direction: str) -> float:
         """
-        TP/SL generation using tick volatility as the floor and liquidation
-        structure as the anchor.
-
-        Priority:
-          1. Structural TP — nearest swing high above (LONG) or swing low below (SHORT),
-             placed at EXTENDED_LIQ_TP_RATIO (80%) of the distance to avoid setting TP
-             directly at a defended level.
-          2. Structural SL — nearest swing low below (LONG) or swing high above (SHORT),
-             placed 0.05% beyond the level so a single wick doesn't stop out.
-          3. RR validation — structural targets only accepted if RR >= EXTENDED_MIN_RR.
-          4. Wick-out guard — structural SL rejected if tighter than 30% of micro_range
-             (prevents SL being so close that normal candle noise triggers it).
-          5. Tick-based fallback — used for TP or SL individually if structural
-             equivalent fails any check. Not an all-or-nothing fallback.
+        Liquidity sweep: wick takes out prior 5-candle extreme,
+        body closes against the wick (reversal confirmation).
         """
-        # ── Tick-based floor ──────────────────────────────────────────────────────
-        ticks = list(tick_buffer)
-        if len(ticks) >= TICK_WINDOW_FOR_RANGE:
-            recent_prices = [t["price"] for t in ticks[-TICK_WINDOW_FOR_RANGE:]]
-        else:
-            recent_prices = [t["price"] for t in ticks]
+        if len(df) < 6:
+            return 0.0
+        current = df.iloc[-1]
+        prior_5 = df.iloc[-6:-1]
+        body_bullish = current["close"] > current["open"]
+        body_bearish = current["close"] < current["open"]
 
-        micro_range = (
-            max(recent_prices) - min(recent_prices)
-            if recent_prices else entry * MIN_RANGE_PCT
+        if direction == "SHORT":
+            if current["high"] > prior_5["high"].max() and body_bearish:
+                return float(WEIGHT_SWEEP_BONUS)
+        elif direction == "LONG":
+            if current["low"] < prior_5["low"].min() and body_bullish:
+                return float(WEIGHT_SWEEP_BONUS)
+        return 0.0
+
+    # ═══════════════════════════════════════════════════════════════════
+    # LAYER 3 — TIER QUALIFICATION
+    # ═══════════════════════════════════════════════════════════════════
+
+    def _qualify_tier(self, adjusted: float, regime: RegimeProfile, direction: str) -> str | None:
+        """Regime-aware tier qualification matrix."""
+        htf_aligned = (
+            (direction == "LONG" and regime.htf_trend == "UP")
+            or (direction == "SHORT" and regime.htf_trend == "DOWN")
         )
-        micro_range = max(micro_range, entry * MIN_RANGE_PCT)
+        htf_against = (
+            (direction == "LONG" and regime.htf_trend == "DOWN")
+            or (direction == "SHORT" and regime.htf_trend == "UP")
+        )
 
+        if htf_aligned:
+            if adjusted >= TIER_HTF_ALIGNED_EXTENDED:
+                return "EXTENDED"
+            if adjusted >= TIER_HTF_ALIGNED_STRONG:
+                return "STRONG"
+            if adjusted >= TIER_HTF_ALIGNED_SCALP:
+                return "SCALP"
+        elif htf_against:
+            if adjusted >= TIER_HTF_AGAINST_SCALP:
+                return "SCALP"
+        else:
+            if adjusted >= TIER_NEUTRAL_STRONG:
+                return "STRONG"
+            if adjusted >= TIER_NEUTRAL_SCALP:
+                return "SCALP"
+        return None
+
+    # ═══════════════════════════════════════════════════════════════════
+    # LAYER 4 — TARGET GENERATION
+    # ═══════════════════════════════════════════════════════════════════
+
+    def _compute_atr(self, df: pd.DataFrame) -> float:
+        atr_series = ta.atr(df["high"], df["low"], df["close"], length=VOLATILITY_ATR_PERIOD)
+        if atr_series is None or atr_series.empty or pd.isna(atr_series.iloc[-1]):
+            return float(df["close"].iloc[-1]) * PRICE_ACTION_MIN_RANGE_PCT
+        return float(atr_series.iloc[-1])
+
+    def _tp_score_multiplier(self, score: float, tier: str) -> float:
+        """Linear interpolation within the tier's normalized score band."""
+        if tier == "SCALP":
+            normalized = max(0.0, min((score - TIER_HTF_ALIGNED_SCALP) / 9, 1.0))
+            return TP_MULT_SCALP_MIN + normalized * (TP_MULT_SCALP_MAX - TP_MULT_SCALP_MIN)
         if tier == "STRONG":
-            tp_mult, sl_mult = STRONG_TP_MULT, STRONG_SL_MULT
-        else:
-            tp_mult, sl_mult = SCALP_TP_MULT, SCALP_SL_MULT
+            normalized = max(0.0, min((score - TIER_HTF_ALIGNED_STRONG) / 9, 1.0))
+            return TP_MULT_STRONG_MIN + normalized * (TP_MULT_STRONG_MAX - TP_MULT_STRONG_MIN)
+        if tier == "EXTENDED":
+            normalized = max(0.0, min((score - TIER_HTF_ALIGNED_EXTENDED) / 35, 1.0))
+            return TP_MULT_EXTENDED_MIN + normalized * (TP_MULT_EXTENDED_MAX - TP_MULT_EXTENDED_MIN)
+        return 1.0
 
-        # Tick-based baseline — used as fallback for either TP or SL
+    def _generate_targets(
+        self,
+        entry: float,
+        direction: str,
+        tier: str,
+        score: float,
+        atr: float,
+        liq_levels: dict,
+    ) -> dict:
+        """
+        Fixed-percentage TP/SL geometry (v2.1 / A1+A2).
+
+        - SCALP/STRONG: TP/SL set as % of entry. A liquidation cluster between
+          entry and the percentage TP CAPS the TP closer (never widens it).
+        - EXTENDED: percentage-based trail. activate(0.25%) > distance(0.20%)
+          guarantees ≥0.05% locked profit once the trail arms.
+
+        `tp_mult` is computed from score for telemetry only — it no longer
+        scales prices. `atr` is unused but retained in the signature for API
+        compatibility (callers still pass it).
+        """
+        tp_mult = self._tp_score_multiplier(score, tier)
+
+        # ── EXTENDED: percentage trail with fixed initial SL ──────────
+        if tier == "EXTENDED":
+            if direction == "LONG":
+                sl = entry * (1 - EXTENDED_INITIAL_SL_PCT)
+            else:
+                sl = entry * (1 + EXTENDED_INITIAL_SL_PCT)
+            return {
+                "tp": None,
+                "sl": sl,
+                "trail_activate_distance": entry * TRAIL_ACTIVATE_PCT,
+                "trail_distance": entry * TRAIL_DISTANCE_PCT,
+                "exit_strategy": "trailing",
+                "tp_multiplier": tp_mult,
+            }
+
+        # ── SCALP / STRONG: fixed-percentage TP/SL with structural cap
+        if tier == "SCALP":
+            tp_pct, sl_pct = SCALP_TP_PCT, SCALP_SL_PCT
+        else:  # STRONG
+            tp_pct, sl_pct = STRONG_TP_PCT, STRONG_SL_PCT
+
+        tp_distance = entry * tp_pct
+        sl_distance = entry * sl_pct
+
         if direction == "LONG":
-            base_tp = entry + (micro_range * tp_mult)
-            base_sl = entry - (micro_range * sl_mult)
+            buy_side = liq_levels.get("buy_side", []) if liq_levels else []
+            candidates = [l for l in buy_side if l > entry]
+            if candidates:
+                structural_cap = (min(candidates) - entry) * STRUCTURAL_TP_CAP_RATIO
+                if structural_cap > 0:
+                    tp_distance = min(tp_distance, structural_cap)
+            tp = entry + tp_distance
+            sl = entry - sl_distance
         else:
-            base_tp = entry - (micro_range * tp_mult)
-            base_sl = entry + (micro_range * sl_mult)
+            sell_side = liq_levels.get("sell_side", []) if liq_levels else []
+            candidates = [l for l in sell_side if l < entry]
+            if candidates:
+                structural_cap = (entry - max(candidates)) * STRUCTURAL_TP_CAP_RATIO
+                if structural_cap > 0:
+                    tp_distance = min(tp_distance, structural_cap)
+            tp = entry - tp_distance
+            sl = entry + sl_distance
 
-        buy_side  = liq_result.get("buy_side",  [])
-        sell_side = liq_result.get("sell_side", [])
-
-        # No structural data — return tick-based immediately
-        if not buy_side and not sell_side:
-            scoring_logger.info(
-                f"  Targets          — TP: {base_tp:.2f} | SL: {base_sl:.2f} | "
-                f"Method: tick_only (no structural levels)"
-            )
-            return base_tp, base_sl
-
-        # ── Structural TP ─────────────────────────────────────────────────────────
-        # LONG TP target: nearest swing high above entry.
-        #   Shorts have stops just above this level. When price breaks through,
-        #   those stops fire as market buys — cascading the move further.
-        #   Place at 80% of the distance so TP is hit before the level itself
-        #   is fully defended by the remaining shorts.
-        #
-        # SHORT TP target: nearest swing low below entry (mirror logic).
-        structural_tp = None
-
-        if direction == "LONG":
-            tp_candidates = [l for l in buy_side if l > entry]
-            if tp_candidates:
-                nearest_above = min(tp_candidates)
-                structural_tp = entry + (nearest_above - entry) * EXTENDED_LIQ_TP_RATIO
-
-        else:
-            tp_candidates = [l for l in sell_side if l < entry]
-            if tp_candidates:
-                nearest_below = max(tp_candidates)
-                structural_tp = entry - (entry - nearest_below) * EXTENDED_LIQ_TP_RATIO
-
-        # ── Structural SL ─────────────────────────────────────────────────────────
-        # LONG SL anchor: nearest swing low below entry.
-        #   Place SL 0.05% below it — if price closes below this swing low,
-        #   the support structure is broken and the trade thesis is invalid.
-        #
-        # SHORT SL anchor: nearest swing high above entry (mirror logic).
-        structural_sl = None
-
-        if direction == "LONG":
-            sl_candidates = [l for l in sell_side if l < entry]
-            if sl_candidates:
-                nearest_below = max(sl_candidates)
-                structural_sl = nearest_below * (1 - 0.0005)
-
-        else:
-            sl_candidates = [l for l in buy_side if l > entry]
-            if sl_candidates:
-                nearest_above = min(sl_candidates)
-                structural_sl = nearest_above * (1 + 0.0005)
-
-        # ── Select final TP ───────────────────────────────────────────────────────
-        # Use structural TP only if RR >= EXTENDED_MIN_RR when combined with
-        # whichever SL will be used. Falls back to tick-based TP individually.
-        final_tp = base_tp
-        tp_method = "tick_based"
-
-        if structural_tp is not None:
-            sl_for_rr = structural_sl if structural_sl is not None else base_sl
-            sl_dist   = abs(entry - sl_for_rr)
-            tp_dist   = abs(structural_tp - entry)
-
-            if sl_dist > 0 and tp_dist / sl_dist >= EXTENDED_MIN_RR:
-                final_tp  = structural_tp
-                tp_method = "structural"
-
-        # ── Select final SL ───────────────────────────────────────────────────────
-        # Use structural SL only if it is not tighter than 30% of micro_range.
-        # Below that threshold, a single candle wick stops the trade out before
-        # the setup has time to develop — tick-based SL is safer in that case.
-        final_sl = base_sl
-        sl_method = "tick_based"
-
-        if structural_sl is not None:
-            min_sl_dist = micro_range * 0.3
-            if abs(entry - structural_sl) >= min_sl_dist:
-                final_sl  = structural_sl
-                sl_method = "structural"
-
-        scoring_logger.info(
-            f"  Targets          — TP: {final_tp:.2f} ({tp_method}) | "
-            f"SL: {final_sl:.2f} ({sl_method}) | "
-            f"RR: {abs(final_tp - entry) / abs(entry - final_sl):.2f}"
-            if abs(entry - final_sl) > 0 else
-            f"  Targets          — TP: {final_tp:.2f} | SL: {final_sl:.2f} | RR: N/A"
-        )
-        return final_tp, final_sl, tp_method
+        return {
+            "tp": tp,
+            "sl": sl,
+            "exit_strategy": "fixed",
+            "tp_multiplier": tp_mult,
+        }

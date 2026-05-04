@@ -8,8 +8,7 @@ from . import models
 from .api import analytics
 from .services.ingestion import binance_ws_ingestion
 from .services.lifecycle import monitor_active_trades
-from .services.opportunity_analyzer import opportunity_analyzer_loop
-from .services.backtest_engine import backtest_engine_loop
+from .services.recorder import recorder
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -33,12 +32,26 @@ async def lifespan(app: FastAPI):
     
     logger = logging.getLogger(__name__)
     
-    # Initialize database tables — drop and recreate all tables.
-    # Development phase: enum migration from VARCHAR→SmallInteger requires fresh schema.
-    # Remove drop_all before going to production.
+    # Initialize database tables — creates any missing tables (idempotent).
     async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.drop_all)
         await conn.run_sync(Base.metadata.create_all)
+
+    # Idempotent column-add migration for replay tagging on legacy DBs that
+    # were bootstrapped from create_script.sql before sections 5–7 existed.
+    # ADD COLUMN IF NOT EXISTS is a no-op when the column is already present,
+    # so this is safe to run on every startup.
+    from sqlalchemy import text
+    async with engine.begin() as conn:
+        for table in ("app_signals", "user_trades", "scoring_snapshots"):
+            await conn.execute(text(
+                f"ALTER TABLE {table} "
+                f"ADD COLUMN IF NOT EXISTS replay_run_id INTEGER "
+                f"REFERENCES replay_runs(id) ON DELETE CASCADE"
+            ))
+            await conn.execute(text(
+                f"CREATE INDEX IF NOT EXISTS ix_{table}_replay_run_id "
+                f"ON {table} (replay_run_id)"
+            ))
     
     # Start the background ingestion and lifecycle loops
     async def safe_task_runner(coro, name):
@@ -49,18 +62,19 @@ async def lifespan(app: FastAPI):
             import traceback
             scoring_logger.error(traceback.format_exc())
 
+    # Start the raw event recorder before ingestion so the first WS messages are captured.
+    await recorder.start()
+
     ingestion_task = asyncio.create_task(safe_task_runner(binance_ws_ingestion(), "Ingestion"))
     lifecycle_task = asyncio.create_task(safe_task_runner(monitor_active_trades(), "Lifecycle"))
-    analyzer_task = asyncio.create_task(safe_task_runner(opportunity_analyzer_loop(), "OpportunityAnalyzer"))
-    backtest_task = asyncio.create_task(safe_task_runner(backtest_engine_loop(), "BacktestEngine"))
 
     logger.info("PyProphet Started: Database initialized and background loops running.")
     yield
-    # Cleanup on shutdown
+    # Cleanup on shutdown — stop recorder last so any tail events from
+    # ingestion/lifecycle on their way out get a chance to flush.
     ingestion_task.cancel()
     lifecycle_task.cancel()
-    analyzer_task.cancel()
-    backtest_task.cancel()
+    await recorder.stop()
 
 app = FastAPI(title="PyProphet Backend", description="Real-Time Trading & Backtesting Engine", lifespan=lifespan)
 
@@ -103,11 +117,11 @@ app.include_router(analytics.router, prefix="/api", tags=["Analytics"])
 from .api.mode_control import router as mode_router
 app.include_router(mode_router, prefix="/api", tags=["Mode Control"])
 
-from .api.backtest import router as backtest_router
-app.include_router(backtest_router, prefix="/api", tags=["Backtest"])
+from .api.backtest_v2 import router as backtest_v2_router
+app.include_router(backtest_v2_router, prefix="/api/backtest", tags=["Backtest v2"])
 
-from .api.backtest_report import router as backtest_report_router
-app.include_router(backtest_report_router, prefix="/api", tags=["Backtest Report"])
+from .api.recording import router as recording_router
+app.include_router(recording_router, prefix="/api", tags=["Recording"])
 
 from .api.ws import router as ws_router
 from .api.logger_ws import router as logger_router

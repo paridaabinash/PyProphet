@@ -1,5 +1,7 @@
-import { Component, OnDestroy, OnInit, ChangeDetectorRef, ChangeDetectionStrategy } from '@angular/core';
+import { Component, OnDestroy, OnInit, ChangeDetectorRef, ChangeDetectionStrategy, ViewChild, ElementRef, AfterViewChecked } from '@angular/core';
 import { CommonModule } from '@angular/common';
+import { Subscription } from 'rxjs';
+import { LogStore } from '../core/stores/log.store';
 
 @Component({
   selector: 'app-logs',
@@ -7,24 +9,28 @@ import { CommonModule } from '@angular/common';
   imports: [CommonModule],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
-    <div class="panel-header" style="background-color: transparent">
+    <div class="panel-header">
       <span>System Logs</span>
       <span class="ws-status" [class.connected]="wsConnected">{{ wsConnected ? '● LIVE' : '● OFFLINE' }}</span>
     </div>
     <div class="terminal" #terminal>
       @for (log of logs; track $index) {
-        <pre>{{ log }}</pre>
+        <pre>{{ shiftToIst(log) }}</pre>
       }
     </div>
   `,
   styles: [`
-    :host { display: flex; flex-direction: column; height: 100%; width: 100%; }
-    .panel-header { display: flex; justify-content: space-between; align-items: center; }
+    :host { display: flex; flex-direction: column; height: 100%; width: 100%; background: var(--bg-primary); }
+    .panel-header {
+      display: flex; justify-content: space-between; align-items: center;
+      padding: 6px 12px; background: var(--bg-secondary);
+      border-bottom: 1px solid var(--border-color);
+      color: var(--text-primary); font-size: 0.75rem;
+    }
     .ws-status {
       font-family: 'JetBrains Mono', monospace; font-size: 0.6rem; font-weight: 600;
-      letter-spacing: 0.5px;
+      letter-spacing: 0.5px; color: var(--danger);
     }
-    .ws-status { color: var(--danger); }
     .ws-status.connected { color: var(--success); }
     .terminal {
       flex-grow: 1; padding: 8px 12px; overflow-y: auto;
@@ -35,88 +41,55 @@ import { CommonModule } from '@angular/common';
     pre { margin: 0; white-space: pre-wrap; word-wrap: break-word; }
   `]
 })
-export class Logs implements OnInit, OnDestroy {
-  logs: string[] = ["> Initializing PyProphet Logging Daemon..."];
+export class Logs implements OnInit, OnDestroy, AfterViewChecked {
+  @ViewChild('terminal') terminalRef!: ElementRef<HTMLElement>;
+
+  logs: string[] = [];
   wsConnected = false;
 
-  private ws!: WebSocket;
-  private reconnectTimer: any = null;
-  private reconnectAttempts = 0;
-  private maxReconnectDelay = 10000; // Cap at 10 seconds
-  private destroyed = false;
+  private subs = new Subscription();
+  private pendingScroll = false;
+  private prevLength = 0;
 
-  constructor(private cdr: ChangeDetectorRef) {}
+  constructor(private store: LogStore, private cdr: ChangeDetectorRef) {}
 
   ngOnInit() {
-    this.connect();
+    this.subs.add(this.store.lines$.subscribe((lines) => {
+      this.logs = lines;
+      if (lines.length !== this.prevLength) {
+        this.prevLength = lines.length;
+        this.pendingScroll = true;
+      }
+      this.cdr.markForCheck();
+    }));
+    this.subs.add(this.store.connected$.subscribe((c) => {
+      this.wsConnected = c;
+      this.cdr.markForCheck();
+    }));
   }
 
-  ngOnDestroy() {
-    this.destroyed = true;
-    clearTimeout(this.reconnectTimer);
-    if (this.ws) {
-      this.ws.close();
+  ngAfterViewChecked() {
+    if (this.pendingScroll && this.terminalRef) {
+      const el = this.terminalRef.nativeElement;
+      el.scrollTop = el.scrollHeight;
+      this.pendingScroll = false;
     }
   }
 
-  private connect() {
-    if (this.destroyed) return;
-
-    console.log(`[LOGS] Connecting to ws://localhost:8000/ws/logs (attempt ${this.reconnectAttempts + 1})...`);
-    this.ws = new WebSocket(`ws://localhost:8000/ws/logs`);
-
-    this.ws.onopen = () => {
-      console.log('[LOGS] ✅ Connected');
-      this.wsConnected = true;
-      this.reconnectAttempts = 0; // Reset backoff on successful connection
-      this.logs.push('> Connected to PyProphet Logging Daemon.');
-      this.cdr.detectChanges();
-      this.scrollToBottom();
-    };
-
-    this.ws.onmessage = (event) => {
-      this.scrollToBottom();
-      const msg = event.data;
-      this.logs.push(msg.trim());
-
-      // Keep buffer manageable (last 200 lines max for ultra-fast rendering)
-      if (this.logs.length > 200) {
-        this.logs.splice(0, this.logs.length - 100);
-      }
-      this.cdr.detectChanges();
-      this.scrollToBottom();
-    };
-
-    this.ws.onerror = (error) => {
-      console.error('[LOGS] ❌ WebSocket error:', error);
-    };
-
-    this.ws.onclose = (event) => {
-      console.log(`[LOGS] WebSocket closed. Code: ${event.code}, Clean: ${event.wasClean}`);
-      this.wsConnected = false;
-
-      // Auto-reconnect with exponential backoff (1s, 2s, 4s, 8s, 10s cap)
-      if (!this.destroyed) {
-        const delay = Math.min(1000 * Math.pow(2, this.reconnectAttempts), this.maxReconnectDelay);
-        this.reconnectAttempts++;
-        this.logs.push(`> [Connection lost. Reconnecting in ${delay / 1000}s...]`);
-        this.cdr.detectChanges();
-        this.scrollToBottom();
-
-        this.reconnectTimer = setTimeout(() => this.connect(), delay);
-      }
-    };
+  ngOnDestroy() {
+    this.subs.unsubscribe();
   }
 
-  private scrollToBottom(force: boolean = false) {
-    setTimeout(() => {
-      const el = document.querySelector('.terminal');
-      if (el) {
-        const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-        if (distanceFromBottom < 100 || force) {
-          el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
-        }
-      }
-    }, 50);
+  // Backend logs prepend `[HH:MM:SS]` in container time (UTC). Rewrite that
+  // prefix to IST so it matches the user's wall clock.
+  shiftToIst(line: string): string {
+    return line.replace(/^\[(\d{2}):(\d{2}):(\d{2})\]/, (_, h, m, s) => {
+      const total = ((+h * 3600 + +m * 60 + +s) + 5 * 3600 + 30 * 60) % 86400;
+      const hh = Math.floor(total / 3600);
+      const mm = Math.floor((total % 3600) / 60);
+      const ss = total % 60;
+      const pad = (n: number) => n.toString().padStart(2, '0');
+      return `[${pad(hh)}:${pad(mm)}:${pad(ss)}]`;
+    });
   }
 }

@@ -1,12 +1,7 @@
-import { Component, OnInit } from '@angular/core';
+import { Component, OnInit, OnDestroy, ChangeDetectionStrategy, ChangeDetectorRef } from '@angular/core';
 import { CommonModule } from '@angular/common';
-
-interface ModeState {
-  brain_mode: string;
-  exchange_mode: string;
-  valid_brain_modes: string[];
-  valid_exchange_modes: string[];
-}
+import { Subscription } from 'rxjs';
+import { ModeStore, ModeState } from '../core/stores/mode.store';
 
 @Component({
   selector: 'app-mode-control',
@@ -29,7 +24,6 @@ interface ModeState {
           <button *ngFor="let mode of brainModes"
             class="toggle-btn"
             [class.active]="state?.brain_mode === mode.id"
-            [class.disabled]="isBlocked(mode.id)"
             [ngClass]="'brain-' + mode.id"
             (click)="switchBrain(mode.id)">
             {{ mode.label }}
@@ -94,7 +88,6 @@ interface ModeState {
     .toggle-btn:hover:not(.disabled) { background: var(--bg-hover); border-color: var(--border-active); }
     .toggle-btn.active.brain-pandas { background: var(--success-dim); border-color: var(--mode-pandas); color: var(--mode-pandas); }
     .toggle-btn.active.brain-claude { background: rgba(168,85,247,0.12); border-color: var(--mode-claude); color: var(--mode-claude); }
-    .toggle-btn.active.brain-random { background: var(--warning-dim); border-color: var(--mode-random); color: var(--mode-random); }
     .toggle-btn.active.exchange-testnet { background: var(--warning-dim); border-color: var(--mode-testnet); color: var(--mode-testnet); }
     .toggle-btn.active.exchange-live { background: var(--danger-dim); border-color: var(--mode-live); color: var(--mode-live); }
     .toggle-btn.disabled { opacity: 0.3; cursor: not-allowed; text-decoration: line-through; }
@@ -110,16 +103,16 @@ interface ModeState {
       color: var(--success); letter-spacing: 0.5px;
     }
     .status-indicator.error { color: var(--danger); }
-  `]
+  `],
+  changeDetection: ChangeDetectionStrategy.OnPush,
 })
-export class ModeControl implements OnInit {
+export class ModeControl implements OnInit, OnDestroy {
   state: ModeState | null = null;
   error: string = '';
 
   brainModes = [
     { id: 'pandas', label: 'Pandas/TA' },
     { id: 'claude', label: 'Claude AI' },
-    { id: 'random', label: 'Random' },
   ];
 
   exchangeModes = [
@@ -127,53 +120,23 @@ export class ModeControl implements OnInit {
     { id: 'live', label: 'Live' },
   ];
 
-  async ngOnInit() {
-    await this.fetchCurrentMode();
+  private subs = new Subscription();
+
+  constructor(private mode: ModeStore, private cdr: ChangeDetectorRef) {}
+
+  ngOnInit() {
+    this.subs.add(this.mode.state$.subscribe((s) => { this.state = s; this.cdr.markForCheck(); }));
+    this.subs.add(this.mode.error$.subscribe((e) => { this.error = e; this.cdr.markForCheck(); }));
   }
 
-  async fetchCurrentMode() {
-    try {
-      const resp = await fetch('http://localhost:8000/api/mode');
-      this.state = await resp.json();
-      this.error = '';
-    } catch {
-      this.error = 'DISCONNECTED';
-    }
+  ngOnDestroy() { this.subs.unsubscribe(); }
+
+  switchBrain(brain: string) {
+    this.mode.setMode(brain, this.state?.exchange_mode || 'testnet');
   }
 
-  isBlocked(brainId: string): boolean {
-    return brainId === 'random' && this.state?.exchange_mode === 'live';
-  }
-
-  async switchBrain(brain: string) {
-    if (this.isBlocked(brain)) return;
-    await this.setMode(brain, this.state?.exchange_mode || 'testnet');
-  }
-
-  async switchExchange(exchange: string) {
+  switchExchange(exchange: string) {
     const brain = this.state?.brain_mode || 'pandas';
-    if (brain === 'random' && exchange === 'live') return;
-    await this.setMode(brain, exchange);
-  }
-
-  private async setMode(brain: string, exchange: string) {
-    try {
-      const resp = await fetch('http://localhost:8000/api/mode', {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ brain_mode: brain, exchange_mode: exchange }),
-      });
-
-      if (resp.ok) {
-        await this.fetchCurrentMode();
-        this.error = '';
-      } else {
-        const data = await resp.json();
-        this.error = data.detail || 'SWITCH FAILED';
-        setTimeout(() => this.error = '', 3000);
-      }
-    } catch {
-      this.error = 'DISCONNECTED';
-    }
+    this.mode.setMode(brain, exchange);
   }
 }

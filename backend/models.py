@@ -1,4 +1,5 @@
-from sqlalchemy import Column, Integer, SmallInteger, String, Float, DateTime, Boolean, ForeignKey, Index, JSON
+from sqlalchemy import Column, Integer, BigInteger, SmallInteger, String, Float, DateTime, Boolean, ForeignKey, Index
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import relationship
 from datetime import datetime
 from .database import Base
@@ -13,19 +14,22 @@ class AppSignal(Base):
     direction = Column(SmallInteger)                       # enums.Direction: 0=LONG, 1=SHORT
     probability_score = Column(Integer)
     suggested_entry_price = Column(Float)
-    suggested_tp = Column(Float)
+    suggested_tp = Column(Float, nullable=True)            # nullable for trailing exits
     suggested_sl = Column(Float)
     expected_timeframe_mins = Column(Integer)
 
-    # HFT Evolution fields
-    signal_tier = Column(SmallInteger, nullable=True)      # enums.SignalTier: 0=STRONG, 1=SCALP
-    ob_imbalance = Column(Float, nullable=True)
-    tick_momentum = Column(Float, nullable=True)
+    # v2 architecture fields
+    signal_tier = Column(SmallInteger, nullable=True)      # 0=STRONG, 1=SCALP, 2=EXTENDED
     trade_duration_s = Column(Integer, nullable=True)
+    exit_strategy = Column(String, nullable=False, default="fixed")  # "fixed" | "trailing"
+    tp_multiplier = Column(Float, nullable=True)
 
     # Mode Matrix fields
-    brain_mode = Column(SmallInteger, nullable=False, default=0, index=True)    # enums.BrainMode
-    exchange_mode = Column(SmallInteger, nullable=False, default=0, index=True) # enums.ExchangeMode
+    brain_mode = Column(SmallInteger, nullable=False, default=0, index=True)
+    exchange_mode = Column(SmallInteger, nullable=False, default=0, index=True)
+
+    # Replay tagging — NULL = live, otherwise FK to replay_runs.id
+    replay_run_id = Column(Integer, ForeignKey("replay_runs.id", ondelete="CASCADE"), nullable=True, index=True)
 
     # Relationships
     trades = relationship("UserTrade", back_populates="signal")
@@ -40,10 +44,10 @@ class UserTrade(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     signal_id = Column(Integer, ForeignKey("app_signals.id"))
-    status = Column(SmallInteger)                           # enums.TradeStatus: 0=ACTIVE, 1=CLOSED_TP, 2=CLOSED_SL, 3=INVALIDATED
+    status = Column(SmallInteger)
     invalidation_reason = Column(String, nullable=True)
     actual_entry_price = Column(Float)
-    actual_tp = Column(Float)
+    actual_tp = Column(Float, nullable=True)               # nullable for trailing
     actual_sl = Column(Float)
     close_price = Column(Float, nullable=True)
     realized_pnl = Column(Float, nullable=True)
@@ -56,9 +60,20 @@ class UserTrade(Base):
     opened_at = Column(DateTime, nullable=True)
     closed_at = Column(DateTime, nullable=True)
 
+    # ── v2: trailing-stop columns (EXTENDED tier) ──────────────────
+    exit_strategy = Column(String, nullable=False, default="fixed")  # "fixed" | "trailing"
+    trail_activate_distance = Column(Float, nullable=True)
+    trail_distance = Column(Float, nullable=True)
+    trail_high_water_mark = Column(Float, nullable=True)   # for LONG
+    trail_low_water_mark = Column(Float, nullable=True)    # for SHORT
+    trail_active = Column(Boolean, default=False)
+
     # Mode Matrix fields
     brain_mode = Column(SmallInteger, nullable=False, default=0, index=True)
     exchange_mode = Column(SmallInteger, nullable=False, default=0, index=True)
+
+    # Replay tagging — NULL = live, otherwise FK to replay_runs.id
+    replay_run_id = Column(Integer, ForeignKey("replay_runs.id", ondelete="CASCADE"), nullable=True, index=True)
 
     # Relationships
     signal = relationship("AppSignal", back_populates="trades")
@@ -74,19 +89,16 @@ class ModeSession(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     timestamp = Column(DateTime, default=datetime.utcnow)
-    brain_mode = Column(SmallInteger, nullable=False)       # enums.BrainMode
-    exchange_mode = Column(SmallInteger, nullable=False)     # enums.ExchangeMode
+    brain_mode = Column(SmallInteger, nullable=False)
+    exchange_mode = Column(SmallInteger, nullable=False)
     switched_from_brain = Column(SmallInteger, nullable=True)
     switched_from_exchange = Column(SmallInteger, nullable=True)
 
 
 class ScoringSnapshot(Base):
     """
-    Records every scoring evaluation — signals emitted AND all rejections.
-    Populated every ~2s by the scoring loop. Foundation for backtesting analysis.
-
-    outcome: enums.ScoringOutcome (SmallInteger 0-12)
-    direction: enums.Direction (SmallInteger 0-1, nullable)
+    Records every scoring evaluation (v2 architecture) — signals AND rejections.
+    Populated every ~2s by the scoring loop.
     """
     __tablename__ = "scoring_snapshots"
 
@@ -95,91 +107,110 @@ class ScoringSnapshot(Base):
     pair = Column(String, nullable=False)
     current_price = Column(Float, nullable=False)
 
-    # Evaluation outcome classification
     outcome = Column(SmallInteger, nullable=False)          # enums.ScoringOutcome
-
-    # Direction (None if gate-blocked before direction was determined)
     direction = Column(SmallInteger, nullable=True)         # enums.Direction
+    tier = Column(SmallInteger, nullable=True)              # enums.SignalTier
 
-    # Layer 1 gate diagnostics
-    gate_micro_trend_hh = Column(SmallInteger, nullable=True)
-    gate_micro_trend_hl = Column(SmallInteger, nullable=True)
-    gate_micro_trend_ll = Column(SmallInteger, nullable=True)
-    gate_micro_trend_lh = Column(SmallInteger, nullable=True)
+    # Layer 0 gates
+    gate_price_action_range_pct = Column(Float, nullable=True)
     gate_volatility_ratio = Column(Float, nullable=True)
     gate_spread_pct = Column(Float, nullable=True)
+    gate_data_freshness_ok = Column(Boolean, nullable=True)
+    gate_cooldown_remaining_s = Column(Float, nullable=True)
 
-    # Layer 2 component scores (None if gate-blocked)
-    score_ob_imbalance = Column(Float, nullable=True)
-    score_tick_momentum = Column(Float, nullable=True)
-    score_micro_sr = Column(Float, nullable=True)
-    score_candle_body = Column(Float, nullable=True)
-    score_body_accel = Column(Float, nullable=True)
-    score_wick_rejection = Column(Float, nullable=True)
-    score_volume_confirm = Column(Float, nullable=True)
-    score_liquidation = Column(Float, nullable=True)
-    score_htf_channel = Column(Float, nullable=True)
+    # Layer 1 regime
+    htf_trend = Column(String, nullable=True)
+    htf_strength = Column(Float, nullable=True)
+    volatility_regime = Column(String, nullable=True)
+    session = Column(String, nullable=True)
+    in_kill_zone = Column(Boolean, nullable=True)
+    ls_ratio = Column(Float, nullable=True)
+    ls_extreme = Column(String, nullable=True)
+    near_24h_high = Column(Boolean, nullable=True)
+    near_24h_low = Column(Boolean, nullable=True)
+    bias_modifier_long = Column(Float, nullable=True)
+    bias_modifier_short = Column(Float, nullable=True)
+
+    # Layer 2 component scores per direction
+    score_ob_pressure_long = Column(Float, nullable=True)
+    score_ob_pressure_short = Column(Float, nullable=True)
+    score_ob_delta_flow_long = Column(Float, nullable=True)
+    score_ob_delta_flow_short = Column(Float, nullable=True)
+    score_tick_aggression_long = Column(Float, nullable=True)
+    score_tick_aggression_short = Column(Float, nullable=True)
+    score_trade_size_skew_long = Column(Float, nullable=True)
+    score_trade_size_skew_short = Column(Float, nullable=True)
+    score_spoof_long = Column(Float, nullable=True)
+    score_spoof_short = Column(Float, nullable=True)
+    score_liquidation_long = Column(Float, nullable=True)
+    score_liquidation_short = Column(Float, nullable=True)
+    score_sweep_long = Column(Float, nullable=True)
+    score_sweep_short = Column(Float, nullable=True)
+
+    long_raw_total = Column(Float, nullable=True)
+    short_raw_total = Column(Float, nullable=True)
+    long_normalized = Column(Float, nullable=True)
+    short_normalized = Column(Float, nullable=True)
     raw_total = Column(Float, nullable=True)
     normalized_score = Column(Float, nullable=True)
 
-    # Raw market values for what-if replay
-    ob_imbalance_value = Column(Float, nullable=True)
-    tick_momentum_value = Column(Float, nullable=True)
-
-    # FK to the emitted signal (None for rejections)
     signal_id = Column(Integer, ForeignKey("app_signals.id"), nullable=True)
 
-    # ── Opportunity annotation (populated async, 3+ min after timestamp) ──
-    price_after_60s = Column(Float, nullable=True)
-    price_after_180s = Column(Float, nullable=True)
-    max_favorable_move_pct = Column(Float, nullable=True)
-    max_adverse_move_pct = Column(Float, nullable=True)
-    was_opportunity = Column(Boolean, nullable=True)
-    opportunity_pnl_estimate = Column(Float, nullable=True)
-    annotated_at = Column(DateTime, nullable=True)
+    # Replay tagging — NULL = live, otherwise FK to replay_runs.id
+    replay_run_id = Column(Integer, ForeignKey("replay_runs.id", ondelete="CASCADE"), nullable=True, index=True)
 
     __table_args__ = (
         Index('ix_snapshots_ts_pair', 'timestamp', 'pair'),
         Index('ix_snapshots_outcome', 'outcome'),
-        Index('ix_snapshots_annotated', 'annotated_at'),
     )
 
 
-class BacktestEvent(Base):
+class RawMarketEvent(Base):
     """
-    Section 16 backtest results — completely isolated from live tables.
-
-    Each row represents one hypothetical trade evaluated by the backtest engine:
-    - Mode 1 (MISSED_OPP=0): valid setup that was not emitted as a signal
-    - Mode 2 (SL_AUTOPSY=1): a CLOSED_SL trade replayed with entry variants A/B/C
-    - Mode 3 (NEAR_MISS=2): score 45-59 that passed gates but missed threshold
-
-    All enum columns use SmallInteger for storage efficiency. See backend/enums.py.
+    Captured raw inputs from live ingestion — the replay source-of-truth.
+    One row per WebSocket message / REST poll. Always-on while live ingestion runs.
+    Replay reads these rows in (event_type, captured_at_ms) order to drive the brain.
     """
-    __tablename__ = "backtest_events"
+    __tablename__ = "raw_market_events"
 
     id = Column(Integer, primary_key=True, index=True)
-    session_id = Column(String, nullable=False, index=True)
-    mode = Column(SmallInteger, nullable=False)              # enums.BacktestMode
-    signal_timestamp = Column(DateTime, nullable=False)
-    direction = Column(SmallInteger, nullable=False)          # enums.Direction
-    entry_price = Column(Float, nullable=False)
-    tp_price = Column(Float, nullable=False)
-    sl_price = Column(Float, nullable=False)
-    score = Column(Float, nullable=True)
-    signal_tier = Column(SmallInteger, nullable=True)         # enums.SignalTier
-    vol_regime = Column(SmallInteger, nullable=True)          # enums.VolRegime
-    time_of_day_session = Column(SmallInteger, nullable=True) # enums.TimeSession
-    suppression_reason = Column(SmallInteger, nullable=True)  # enums.SuppressionReason
-    outcome = Column(SmallInteger, nullable=False)            # enums.BacktestOutcome
-    component_scores = Column(JSON, nullable=True)
-    config_snapshot = Column(JSON, nullable=True)
-    autopsy_variant = Column(SmallInteger, nullable=True)     # enums.AutopsyVariant
-    trade_id = Column(Integer, ForeignKey("user_trades.id"), nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    captured_at_ms = Column(BigInteger, nullable=False)         # event-time epoch ms (NOT ingest time)
+    event_type = Column(SmallInteger, nullable=False)           # 0=KLINE_1M 1=KLINE_5M 2=KLINE_15M 3=KLINE_1H 4=DEPTH5 5=OI 6=LS_RATIO
+    payload = Column(JSONB, nullable=False)                     # shape varies per event_type, see services/recorder.py
+    ingested_at = Column(DateTime, default=datetime.utcnow)
 
     __table_args__ = (
-        Index('ix_bt_session', 'session_id'),
-        Index('ix_bt_mode_outcome', 'mode', 'outcome'),
-        Index('ix_bt_vol_regime', 'vol_regime'),
+        Index('ix_raw_events_captured_at', 'captured_at_ms'),
+        Index('ix_raw_events_type_time', 'event_type', 'captured_at_ms'),
+    )
+
+
+class ReplayRun(Base):
+    """
+    Metadata for one record-and-replay job. AppSignal/UserTrade/ScoringSnapshot rows
+    written during a replay carry replay_run_id pointing here. ON DELETE CASCADE means
+    deleting a run wipes its tagged output rows automatically.
+    """
+    __tablename__ = "replay_runs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    label = Column(String, nullable=True)                       # user-supplied free text
+    window_start_ms = Column(BigInteger, nullable=False)
+    window_end_ms = Column(BigInteger, nullable=False)
+    brain_mode = Column(SmallInteger, nullable=False)           # enums.BrainMode
+    exchange_mode = Column(SmallInteger, nullable=False)
+    config_snapshot = Column(JSONB, nullable=True)              # frozen copy of the config values used
+    status = Column(String, nullable=False, default="PENDING")  # PENDING | RUNNING | COMPLETED | FAILED | CANCELLED
+    progress_pct = Column(Float, nullable=False, default=0.0)
+    events_processed = Column(Integer, nullable=False, default=0)
+    ticks_evaluated = Column(Integer, nullable=False, default=0)
+    signals_emitted = Column(Integer, nullable=False, default=0)
+    error_message = Column(String, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    started_at = Column(DateTime, nullable=True)
+    completed_at = Column(DateTime, nullable=True)
+
+    __table_args__ = (
+        Index('ix_replay_runs_status', 'status'),
+        Index('ix_replay_runs_created_at', 'created_at'),
     )
